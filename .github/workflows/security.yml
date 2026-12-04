@@ -36,6 +36,19 @@ jobs:
           chmod +x "$RUNNER_TEMP/osv-scanner"
           "$RUNNER_TEMP/osv-scanner" scan source --lockfile Cargo.lock
 
+      # The RustSec advisories. Keep the version and the SHA-256 the same as in ci.yml.
+      - name: cargo-deny
+        if: ${{ !cancelled() }}
+        env:
+          DENY_VERSION: 0.22.1
+          DENY_SHA256: 13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
+        run: |
+          name="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/deny.tar.gz" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$name.tar.gz"
+          echo "$DENY_SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-deny" --locked check advisories
+
   # Open an issue when the scan fails, so that a person gets a notice.
   # Only this job can write issues. It does not get the code.
   # If an open issue exists, the job adds a comment to it. Then each failure does not make a new issue.
