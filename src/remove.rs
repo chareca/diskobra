@@ -1,0 +1,412 @@
+//! Removal of local files.
+
+use std::ffi::{CStr, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::{env, fs, io, mem};
+use trash::TrashContext;
+use trash::macos::{DeleteMethod, TrashContextExtMacos};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Removal {
+    Trash,
+    Permanent,
+}
+
+/// A protected path and all its content.
+const ALL: usize = usize::MAX;
+
+/// Protected paths, and how many levels are protected: 1 = the path, 2 = the path and its direct entries.
+/// The nearest rule above a path decides.
+const SYSTEM: &[(&str, usize)] = &[
+    ("/", 2),
+    ("/Applications", 1),
+    ("/Applications/Utilities", 1),
+    ("/Library", 2),
+    ("/Library/Apple", ALL),
+    ("/Library/Keychains", ALL),
+    ("/System", ALL),
+    ("/System/Volumes/Data", 2),
+    ("/Users", 2),
+    ("/Volumes", 2),
+    ("/bin", ALL),
+    ("/cores", 1),
+    ("/dev", ALL),
+    ("/opt", 1),
+    ("/opt/homebrew", 1),
+    ("/private", 2),
+    ("/private/etc", ALL),
+    ("/private/tmp", 1),
+    ("/private/var", 2),
+    ("/private/var/db", ALL),
+    // The fourth level is the temporary directory or the cache directory of one user.
+    ("/private/var/folders", 4),
+    ("/private/var/root", ALL),
+    ("/private/var/vm", ALL),
+    ("/sbin", ALL),
+    ("/usr", ALL),
+    ("/usr/local", 2),
+];
+
+/// The same for paths below the home directory.
+const HOME: &[(&str, usize)] = &[
+    ("", 1),
+    (".Trash", 1),
+    (".gnupg", ALL),
+    (".ssh", ALL),
+    ("Applications", 1),
+    ("Desktop", 1),
+    ("Documents", 1),
+    ("Downloads", 1),
+    ("Library", 1),
+    ("Library/Accounts", ALL),
+    ("Library/Application Support", 1),
+    ("Library/Caches", 1),
+    ("Library/Calendars", 1),
+    ("Library/CloudStorage", 2),
+    ("Library/Containers", 1),
+    ("Library/Group Containers", 1),
+    ("Library/HTTPStorages", 1),
+    ("Library/Keychains", ALL),
+    ("Library/LaunchAgents", 1),
+    ("Library/Logs", 1),
+    ("Library/Mail", 1),
+    ("Library/Messages", 1),
+    ("Library/Mobile Documents", 2),
+    ("Library/Preferences", 1),
+    ("Library/Saved Application State", 1),
+    ("Library/WebKit", 1),
+    ("Movies", 1),
+    ("Music", 1),
+    ("Pictures", 1),
+    ("Public", 1),
+];
+
+/// Device and inode. They are the same for each spelling of a path: case, Unicode form, symbolic link or firmlink.
+type Id = (u64, u64);
+
+fn id(path: &Path) -> Option<Id> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn refused(text: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, text)
+}
+
+fn path_of(text: &[libc::c_char]) -> PathBuf {
+    // SAFETY: the kernel ends the text with a zero, in the limits of the array.
+    OsStr::from_bytes(unsafe { CStr::from_ptr(text.as_ptr()) }.to_bytes()).into()
+}
+
+/// The mount point of the volume of `path`, and true if the volume is local.
+fn volume(path: &Path) -> io::Result<(PathBuf, bool)> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: `statfs` is plain data, and `path` ends with a zero.
+    let (result, info) = unsafe {
+        let mut info: libc::statfs = mem::zeroed();
+        (libc::statfs(path.as_ptr(), &mut info), info)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((path_of(&info.f_mntonname), info.f_flags & libc::MNT_LOCAL as u32 != 0))
+}
+
+/// The path with a real parent. A symbolic link in the last component stays a link.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let plain = path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if plain && path.is_absolute() => Ok(parent.canonicalize()?.join(name)),
+        _ => Err(refused("This path is protected.")),
+    }
+}
+
+/// Refuses a protected path. `path` comes from `resolve`.
+fn guard(path: &Path, home: &Path) -> io::Result<()> {
+    let target = fs::symlink_metadata(path)?;
+    let target_id = (target.dev(), target.ino());
+    let parent = path.parent().ok_or_else(|| refused("This path is protected."))?;
+    let home = home.canonicalize()?;
+    let trashes = volume(parent)?.0.join(".Trashes");
+
+    let mut rules: Vec<(Id, usize)> = Vec::new();
+    let mut protect = |path: &Path, levels| {
+        // A protected directory can be a link to a different disk: protect the link and its target.
+        let target = fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        rules.extend(id(path).into_iter().chain(target).map(|id| (id, levels)));
+    };
+    SYSTEM.iter().for_each(|&(path, levels)| protect(Path::new(path), levels));
+    HOME.iter().for_each(|&(path, levels)| protect(&home.join(path), levels));
+    home.ancestors().for_each(|a| protect(a, 1));
+    protect(&trashes, 2);
+
+    for (depth, ancestor) in path.ancestors().enumerate() {
+        let id = id(ancestor).ok_or_else(|| refused("The app could not examine this path."))?;
+        if let Some(levels) = rules.iter().filter(|r| r.0 == id).map(|r| r.1).max() {
+            if depth < levels {
+                return Err(refused("This path is protected."));
+            }
+            break;
+        }
+    }
+    let mounted = crate::volumes::mounted();
+    if mounted.is_empty() {
+        return Err(refused("The app could not examine this path."));
+    }
+    let contains_volume = || mounted.iter().any(|m| m.ancestors().skip(1).any(|a| id(a) == Some(target_id)));
+    if target.is_dir() && (target.dev() != fs::metadata(parent)?.dev() || contains_volume()) {
+        return Err(refused("This path is a volume or contains a volume."));
+    }
+    Ok(())
+}
+
+fn removal_of(path: &Path, home: &Path) -> io::Result<Removal> {
+    let parent = path.parent().ok_or_else(|| refused("This path is protected."))?;
+    let (volume, local) = volume(parent)?;
+    let inside = |trash: &Path| id(trash).is_some_and(|t| parent.ancestors().any(|a| id(a) == Some(t)));
+    let in_trash = inside(&home.join(".Trash")) || inside(&volume.join(".Trashes"));
+    Ok(if in_trash || !local { Removal::Permanent } else { Removal::Trash })
+}
+
+/// Tells how `remove` removes this path.
+pub fn removal(path: &Path) -> Removal {
+    // If there is an error, `remove` finds it too, and it does not remove the path.
+    let home = env::home_dir().unwrap_or_default();
+    resolve(path).and_then(|p| removal_of(&p, &home)).unwrap_or(Removal::Trash)
+}
+
+pub fn remove(path: &Path, confirmed: Removal) -> io::Result<()> {
+    let home = env::home_dir().ok_or_else(|| refused("The app could not find the home directory."))?;
+    remove_with_home(path, confirmed, &home)
+}
+
+fn remove_with_home(path: &Path, confirmed: Removal, home: &Path) -> io::Result<()> {
+    let checked = resolve(path).and_then(|path| {
+        guard(&path, home)?;
+        if removal_of(&path, home)? != confirmed {
+            return Err(refused("The type of removal changed. Select the item again."));
+        }
+        Ok(path)
+    });
+    let event = if confirmed == Removal::Trash { "trash" } else { "remove" };
+    let target = path.to_string_lossy();
+    let path = checked.inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
+    let result = match confirmed {
+        Removal::Trash => move_to_trash(&path),
+        Removal::Permanent => fs::symlink_metadata(&path)
+            .and_then(|m| if m.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) }),
+    };
+    match &result {
+        Ok(()) => crate::log::event(event, &target, "ok", ""),
+        Err(e) => crate::log::event(event, &target, "error", &e.to_string()),
+    }
+    result
+}
+
+fn move_to_trash(path: &Path) -> io::Result<()> {
+    // The crate changes a name that is not UTF-8. The new name can be the name of a different file.
+    if path.to_str().is_none() {
+        return Err(refused("The name of this item is not valid text. Remove it in Finder."));
+    }
+    let mut context = TrashContext::new();
+    context.set_delete_method(DeleteMethod::NsFileManager);
+    context.delete(path).map_err(|e| {
+        crate::log::event("trash", &path.to_string_lossy(), "system_error", &e.to_string());
+        io::Error::other("macOS did not move this item to the Trash. Make sure that you have permission to remove it.")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    /// A directory below $TMPDIR with a home directory. `drop` removes it.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let path = env::temp_dir().join(format!("ronus-remove-{name}-{}", std::process::id()));
+            fs::create_dir_all(path.join("home")).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+
+        fn home(&self) -> PathBuf {
+            self.0.join("home")
+        }
+
+        fn dir(&self, path: &str) -> PathBuf {
+            fs::create_dir_all(self.0.join(path)).unwrap();
+            self.0.join(path)
+        }
+
+        fn file(&self, path: &str) -> PathBuf {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "x").unwrap();
+            path
+        }
+
+        fn allows(&self, path: &Path) -> bool {
+            resolve(path).and_then(|p| guard(&p, &self.home())).is_ok()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn refuses_system_paths() {
+        let t = Temp::new("system");
+        for path in [
+            "",
+            "relative",
+            "/",
+            "/..",
+            "/usr",
+            "/usr/bin/true",
+            "/USR/BIN",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/etc",
+            "/etc/hosts",
+            "/private/var",
+            "/var/db",
+            "/tmp",
+            "/private/tmp",
+            "/System/Library",
+            "/Library",
+            "/Library/Caches",
+            "/Applications",
+            "/applications",
+            "/Users",
+            "/Users/Shared",
+            "/System/Volumes/Data",
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data/Applications",
+            "/Volumes",
+        ] {
+            assert!(!t.allows(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn protects_the_home_directory_but_not_its_content() {
+        let t = Temp::new("home");
+        for path in [".ssh/keys", "Documents/a", "Library/Caches/app", "Library/Keychains/x", ".Trash/old"] {
+            t.dir(&format!("home/{path}"));
+        }
+        t.dir("home/Library/Mobile Documents/com~apple~CloudDocs/a");
+        symlink(t.home(), t.0.join("link")).unwrap();
+        for path in [
+            "home",
+            "home/",
+            "home/.",
+            "HOME",
+            "home/Documents",
+            "home/documents",
+            "link/Documents",
+            "home/Documents/../Documents/a",
+            "home/Library",
+            "home/Library/Caches",
+            "home/Library/Mobile Documents/com~apple~CloudDocs",
+            "home/Library/Keychains/x",
+            "home/.ssh",
+            "link/.ssh/keys",
+            "home/.Trash",
+            "home/missing",
+        ] {
+            assert!(!t.allows(&t.0.join(path)), "{path}");
+        }
+        assert!(!t.allows(&t.0), "the parent of the home directory");
+        for path in [
+            "link",
+            "home/Documents/a",
+            "link/Documents/a",
+            "home/Library/Caches/app",
+            "home/Library/Mobile Documents/com~apple~CloudDocs/a",
+            "home/.Trash/old",
+        ] {
+            assert!(t.allows(&t.0.join(path)), "{path}");
+        }
+        // The firmlink of the data volume gives the same result.
+        let data = Path::new("/System/Volumes/Data").join(t.0.strip_prefix("/").unwrap());
+        assert!(!t.allows(&data.join("home/Documents")));
+        assert!(t.allows(&data.join("home/Documents/a")));
+    }
+
+    #[test]
+    fn removes_permanently_only_after_the_same_confirmation() {
+        let t = Temp::new("type");
+        let home = t.home();
+        let file = t.file("home/a");
+        // A false confirmation. This must not remove the file, and must not use the Trash.
+        assert!(remove_with_home(&file, Removal::Permanent, &home).is_err());
+        let trashed = t.file("home/.Trash/b/c");
+        assert!(remove_with_home(&trashed, Removal::Trash, &home).is_err());
+        assert!(file.exists() && trashed.exists());
+        assert_eq!(removal_of(&file, &home).unwrap(), Removal::Trash);
+
+        let kept = t.file("kept/d");
+        symlink(t.0.join("kept"), home.join(".Trash/b/link")).unwrap();
+        symlink(t.0.join("kept"), home.join(".Trash/link")).unwrap();
+        remove_with_home(&home.join(".Trash/link"), Removal::Permanent, &home).unwrap();
+        remove_with_home(&home.join(".Trash/b"), Removal::Permanent, &home).unwrap();
+        assert!(!home.join(".Trash/b").exists() && fs::symlink_metadata(home.join(".Trash/link")).is_err());
+        assert!(kept.exists());
+        // A link in the Trash to a directory outside: its content is not in the Trash.
+        symlink(t.0.join("kept"), home.join(".Trash/link")).unwrap();
+        assert!(remove_with_home(&home.join(".Trash/link/d"), Removal::Permanent, &home).is_err());
+        assert!(kept.exists());
+    }
+
+    /// A mounted disk image. `drop` detaches it.
+    struct Image(PathBuf);
+
+    impl Drop for Image {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/hdiutil").args(["detach", "-force", "-quiet"]).arg(&self.0).status();
+        }
+    }
+
+    #[test]
+    #[ignore = "slow: it makes and mounts a disk image"]
+    fn uses_the_trash_of_the_volume() {
+        let t = Temp::new("image");
+        let (image, mount) = (t.0.join("disk.dmg"), t.dir("disks/mount"));
+        let hdiutil = |args: &[&str], path: &Path| {
+            assert!(Command::new("/usr/bin/hdiutil").args(args).arg(path).status().unwrap().success());
+        };
+        hdiutil(&["create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "RonusTest"], &image);
+        hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
+        let _detach = Image(mount.clone());
+        let home = t.home();
+
+        assert!(!t.allows(&mount) && !t.allows(&t.0.join("disks")) && !t.allows(&mount.join(".Trashes")));
+        let kept = t.file("disks/mount/kept/inside");
+        let file = t.file("disks/mount/ronus-test-file");
+        let link = mount.join("ronus-test-link");
+        symlink(mount.join("kept"), &link).unwrap();
+        for path in [&file, &link] {
+            assert_eq!(removal_of(path, &home).unwrap(), Removal::Trash);
+            remove_with_home(path, Removal::Trash, &home).unwrap();
+            assert!(fs::symlink_metadata(path).is_err());
+        }
+        assert!(kept.exists());
+
+        // SAFETY: `getuid` has no conditions.
+        let trash = mount.join(".Trashes").join(unsafe { libc::getuid() }.to_string());
+        assert!(fs::symlink_metadata(trash.join("ronus-test-link")).unwrap().is_symlink());
+        assert!(!t.allows(&trash));
+        let trashed = trash.join("ronus-test-file");
+        assert!(remove_with_home(&trashed, Removal::Trash, &home).is_err());
+        remove_with_home(&trashed, Removal::Permanent, &home).unwrap();
+        assert!(!trashed.exists());
+    }
+}

@@ -1,0 +1,230 @@
+//! The result of a scan: a compact tree of files and directories.
+
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+pub type NodeId = u32;
+
+const NONE: NodeId = NodeId::MAX;
+
+/// One directory entry, before it is in the tree.
+pub struct Entry<'a> {
+    pub name: &'a OsStr,
+    /// Bytes on the disk, not the length of the file.
+    pub size: u64,
+    /// Unix time in seconds.
+    pub modified: i64,
+    pub is_dir: bool,
+}
+
+struct Node {
+    size: u64,
+    modified: i64,
+    name_start: usize,
+    name_len: u32,
+    parent: NodeId,
+    first_child: NodeId,
+    next_sibling: NodeId,
+    files: u32,
+    is_dir: bool,
+    removed: bool,
+}
+
+/// A scanner adds the nodes with `push`, parents first. Then it calls `finish`.
+pub struct Tree {
+    nodes: Vec<Node>,
+    names: Vec<u8>,
+}
+
+impl Tree {
+    pub const ROOT: NodeId = 0;
+
+    pub fn new(root: &Path) -> Self {
+        let mut tree = Self { nodes: Vec::new(), names: Vec::new() };
+        tree.add(NONE, &Entry { name: root.as_os_str(), size: 0, modified: 0, is_dir: true });
+        tree
+    }
+
+    fn add(&mut self, parent: NodeId, entry: &Entry) -> NodeId {
+        let id = NodeId::try_from(self.nodes.len()).expect("a tree has fewer than 2^32 nodes");
+        let name = entry.name.as_bytes();
+        self.nodes.push(Node {
+            size: entry.size,
+            modified: entry.modified,
+            name_start: self.names.len(),
+            name_len: name.len() as u32,
+            parent,
+            first_child: NONE,
+            next_sibling: NONE,
+            files: u32::from(!entry.is_dir),
+            is_dir: entry.is_dir,
+            removed: false,
+        });
+        self.names.extend_from_slice(name);
+        id
+    }
+
+    pub fn push(&mut self, parent: NodeId, entry: &Entry) -> NodeId {
+        let id = self.add(parent, entry);
+        self.nodes[id as usize].next_sibling = self.nodes[parent as usize].first_child;
+        self.nodes[parent as usize].first_child = id;
+        id
+    }
+
+    /// Adds the sizes to the parents and puts the largest children first.
+    pub fn finish(&mut self) {
+        // A parent always has a lower ID than its children.
+        for id in (1..self.nodes.len()).rev() {
+            let (size, files, parent) = {
+                let n = &self.nodes[id];
+                (n.size, n.files, n.parent as usize)
+            };
+            self.nodes[parent].size += size;
+            self.nodes[parent].files += files;
+        }
+        let mut children = Vec::new();
+        for id in 0..self.nodes.len() as NodeId {
+            children.clear();
+            children.extend(self.children(id));
+            if children.len() < 2 {
+                continue;
+            }
+            children.sort_unstable_by_key(|&c| (std::cmp::Reverse(self.size(c)), c));
+            self.nodes[id as usize].first_child = children[0];
+            for pair in children.windows(2) {
+                self.nodes[pair[0] as usize].next_sibling = pair[1];
+            }
+            self.nodes[children[children.len() - 1] as usize].next_sibling = NONE;
+        }
+    }
+
+    fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id as usize]
+    }
+
+    /// The name of the entry. The name of the root is its full path.
+    pub fn name(&self, id: NodeId) -> &OsStr {
+        let n = self.node(id);
+        OsStr::from_bytes(&self.names[n.name_start..n.name_start + n.name_len as usize])
+    }
+
+    /// Bytes on the disk, with all the content of a directory.
+    pub fn size(&self, id: NodeId) -> u64 {
+        self.node(id).size
+    }
+
+    /// The number of files in the directory, or 1 for a file.
+    pub fn files(&self, id: NodeId) -> u32 {
+        self.node(id).files
+    }
+
+    pub fn modified(&self, id: NodeId) -> i64 {
+        self.node(id).modified
+    }
+
+    pub fn is_dir(&self, id: NodeId) -> bool {
+        self.node(id).is_dir
+    }
+
+    pub fn is_removed(&self, id: NodeId) -> bool {
+        self.node(id).removed
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        Some(self.node(id).parent).filter(|&p| p != NONE)
+    }
+
+    /// The children, largest first.
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let link = |id: NodeId| Some(id).filter(|&c| c != NONE);
+        std::iter::successors(link(self.node(id).first_child), move |&c| link(self.node(c).next_sibling))
+    }
+
+    /// All the nodes that are not removed.
+    pub fn ids(&self) -> impl Iterator<Item = NodeId> + '_ {
+        (0..self.nodes.len() as NodeId).filter(|&id| !self.node(id).removed)
+    }
+
+    pub fn path(&self, id: NodeId) -> PathBuf {
+        let mut names: Vec<_> = std::iter::successors(Some(id), |&i| self.parent(i)).map(|i| self.name(i)).collect();
+        names.reverse();
+        names.into_iter().collect()
+    }
+
+    /// The node of an absolute path below the root.
+    pub fn find(&self, path: &Path) -> Option<NodeId> {
+        let relative = path.strip_prefix(Path::new(self.name(Self::ROOT))).ok()?;
+        relative
+            .components()
+            .try_fold(Self::ROOT, |dir, part| self.children(dir).find(|&c| self.name(c) == part.as_os_str()))
+    }
+
+    /// Removes a node and its content from the tree, not from the disk.
+    pub fn remove(&mut self, id: NodeId) {
+        let Some(parent) = self.parent(id).filter(|_| !self.is_removed(id)) else { return };
+        let next = self.node(id).next_sibling;
+        if self.node(parent).first_child == id {
+            self.nodes[parent as usize].first_child = next;
+        } else {
+            let previous = self.children(parent).find(|&c| self.node(c).next_sibling == id);
+            if let Some(previous) = previous {
+                self.nodes[previous as usize].next_sibling = next;
+            }
+        }
+        let (size, files) = (self.size(id), self.files(id));
+        let mut ancestor = Some(parent);
+        while let Some(a) = ancestor {
+            self.nodes[a as usize].size -= size;
+            self.nodes[a as usize].files -= files;
+            ancestor = self.parent(a);
+        }
+        let mut pending = vec![id];
+        while let Some(n) = pending.pop() {
+            self.nodes[n as usize].removed = true;
+            pending.extend(self.children(n));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Tree {
+        let mut t = Tree::new(Path::new("/r"));
+        let mut add = |parent, name: &str, size, is_dir| {
+            t.push(parent, &Entry { name: OsStr::new(name), size, modified: 1, is_dir })
+        };
+        let a = add(Tree::ROOT, "a", 0, true);
+        add(Tree::ROOT, "big", 50, false);
+        add(a, "x", 10, false);
+        add(a, "y", 20, false);
+        t.finish();
+        t
+    }
+
+    #[test]
+    fn adds_sizes_and_sorts_children() {
+        let t = sample();
+        assert_eq!((t.size(Tree::ROOT), t.files(Tree::ROOT)), (80, 3));
+        let names: Vec<_> = t.children(Tree::ROOT).map(|c| t.name(c).to_owned()).collect();
+        assert_eq!(names, ["big", "a"]);
+        let y = t.find(Path::new("/r/a/y")).unwrap();
+        assert_eq!(t.path(y), Path::new("/r/a/y"));
+        assert_eq!(t.find(Path::new("/other")), None);
+    }
+
+    #[test]
+    fn remove_updates_all_ancestors() {
+        let mut t = sample();
+        let a = t.find(Path::new("/r/a")).unwrap();
+        let x = t.find(Path::new("/r/a/x")).unwrap();
+        t.remove(x);
+        t.remove(x);
+        assert_eq!((t.size(a), t.size(Tree::ROOT), t.files(a)), (20, 70, 1));
+        t.remove(a);
+        assert_eq!(t.size(Tree::ROOT), 50);
+        assert_eq!(t.ids().count(), 2);
+    }
+}
