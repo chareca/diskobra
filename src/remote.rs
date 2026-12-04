@@ -84,7 +84,9 @@ examine() {
     [ / -ef /. ] || say unknown
     case $HOME in (/*) ;; (*) say unknown ;; esac
     for keys in "$HOME" "$HOME/.ssh" "$HOME/.gnupg" "$HOME/Library/Keychains"; do
-        there=$(cd -P -- "$keys" && echo "$PWD")
+        there=$(cd -P -- "$keys" && printf '%s\n' "$PWD")
+        # A directory of `root` in the home directory is closed, but it is not a link. Its parent gives the same protection.
+        if [ -z "$there" ] && [ ! -L "$keys" ]; then there=$(cd -P -- "${keys%/*}/" && printf '%s\n' "$PWD"); fi
         [ -n "$there" ] || [ ! -d "$keys" ] || say unknown
         if above "$keys" "$path" || above "$there" "$path"; then say protected; fi
         if [ "$keys" != "$HOME" ] && above "$real" "$keys"; then say protected; fi
@@ -127,7 +129,7 @@ check() {
     [ -e "./$name" ] || [ -L "./$name" ] || { echo missing; return; }
     path=${real%/}/$name
     # A dead network disk can stop a check. `head` does not wait for the jobs. `exec` closes the error pipe of SSH in them.
-    answer=$( (exec 2>/dev/null; { examine && echo safe; } & { sleep 60; echo late; } &) | head -n 1)
+    answer=$( (exec 2>/dev/null; { examine && echo safe; } & { sleep 300; echo late; } &) | head -n 1)
     [ "$answer" = safe ] || { echo "${answer:-unknown}"; return; }
     for one in --one-file-system -x ''; do rm -f $one 2>/dev/null && break; done
     # Go makes directories that their owner cannot write.
@@ -577,7 +579,9 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
         b"changed" => Err(refused(CHANGED)),
         b"volume" => Err(refused(VOLUME)),
         b"unknown" => Err(refused("The host could not examine this item.")),
-        b"late" => Err(refused("The host needed too much time to examine this item. A network disk can be the cause.")),
+        b"late" => Err(refused(
+            "The host needed too much time to examine this item. A very large folder or a network disk can be the cause.",
+        )),
         b"root" => Err(refused("Diskobra does not remove files as root over SSH. Connect as a normal user.")),
         b"missing" => Err(io::Error::new(io::ErrorKind::NotFound, "The host could not find this item.")),
         _ if stderr.contains("ermission denied") => {
@@ -1043,6 +1047,29 @@ mod tests {
             let error = remove_with(command, root, &item(&root.join("svc/.ssh"))).unwrap_err();
             assert_eq!(error.to_string(), PROTECTED, "{root:?} {home}");
         }
+    }
+
+    #[test]
+    fn a_closed_key_directory_does_not_stop_other_removals() {
+        let t = Temp::new("closed");
+        let keys = t.0.join("home/.gnupg");
+        fs::create_dir_all(&keys).unwrap();
+        t.file("home/a", "x");
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o000)).unwrap();
+        let remove = |path: &str| remove_with(t.shell(), &t.0, &item(&t.0.join(path)));
+        let results = [remove("home"), remove("home/.gnupg"), remove("home/a")];
+        fs::set_permissions(&keys, fs::Permissions::from_mode(0o700)).unwrap();
+        let errors = results.map(|r| r.err().map(|e| e.to_string()));
+        assert_eq!(errors, [Some(PROTECTED.into()), Some(PROTECTED.into()), None]);
+
+        // The real place of a closed link is not known.
+        t.file("home/b", "x");
+        fs::create_dir_all(t.0.join("closed/ssh")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("closed/ssh"), t.0.join("home/.ssh")).unwrap();
+        fs::set_permissions(t.0.join("closed/ssh"), fs::Permissions::from_mode(0o000)).unwrap();
+        let result = remove_with(t.shell(), &t.0, &item(&t.0.join("home/b")));
+        fs::set_permissions(t.0.join("closed/ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.unwrap_err().to_string().contains("could not examine"));
     }
 
     #[test]
