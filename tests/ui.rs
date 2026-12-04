@@ -1034,18 +1034,21 @@ fn the_settings_are_saved_and_can_be_reset() {
         h
     };
     let mut h = start();
-    assert!(find(&h, "Cobra color").is_none());
+    assert!(find(&h, "Cobra color: Green").is_none());
     h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     h.run_steps(3);
     click(&mut h, "Cobra color: Green");
     click(&mut h, "Hat color: Ivory");
     click(&mut h, "Eye color: Blue");
     click(&mut h, "Background color: Gray");
-    for switch in ["Show files during a scan", "Show the cobra during a scan", "Animations"] {
-        click(&mut h, switch);
-    }
     h.get_by_label("Light").click();
     h.run_steps(3);
+    h.get_by_role_and_label(Role::Tab, "Scan").click();
+    h.run_steps(3);
+    for switch in ["Files", "Cobra", "Animations"] {
+        h.get_by_role_and_label(Role::CheckBox, switch).click();
+        h.run_steps(3);
+    }
     assert_eq!(h.ctx.theme(), Theme::Light);
     let skin = h.state().skin;
     let standard = Skin::default();
@@ -1062,20 +1065,57 @@ fn the_settings_are_saved_and_can_be_reset() {
     assert!(again.state().skin == skin);
     again.run_steps(1);
 
+    h.get_by_role_and_label(Role::Tab, "Appearance").click();
+    h.run_steps(3);
     click(&mut h, "Reset to defaults");
     assert!(h.state().skin == standard);
-    click(&mut h, "Done");
-    assert!(find(&h, "Cobra color").is_none());
-    click(&mut h, "Settings");
-    assert!(find(&h, "Cobra color").is_some());
+    click(&mut h, "Close");
+    assert!(find(&h, "Cobra color: Green").is_none());
+    h.get_by_role_and_label(Role::Button, "Settings").click();
+    h.run_steps(3);
+    assert!(find(&h, "Cobra color: Green").is_some());
     // Escape closes the settings.
     h.key_press(Key::Escape);
     h.run_steps(3);
-    assert!(find(&h, "Cobra color").is_none());
+    assert!(find(&h, "Cobra color: Green").is_none());
     // The menu of macOS calls this function.
     ui::open_settings(&h.ctx);
     h.run_steps(3);
-    assert!(find(&h, "Cobra color").is_some());
+    assert!(find(&h, "Cobra color: Green").is_some());
+}
+
+#[test]
+fn the_arrow_keys_go_through_the_settings() {
+    let mut h = harness(demo(), vec2(1180.0, 760.0), Theme::Dark, None);
+    wait(&mut h, "Macintosh HD");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run_steps(4);
+    let mut expect = |key, text: &str| {
+        h.key_press(key);
+        h.run_steps(4);
+        assert!(find(&h, text).is_some(), "{text}");
+    };
+    expect(Key::ArrowDown, "The detective that looks for your files");
+    expect(Key::ArrowDown, "No saved computers");
+    expect(Key::ArrowRight, "Full Disk Access");
+    expect(Key::ArrowDown, "Source code");
+    expect(Key::ArrowDown, "Reset to defaults");
+    expect(Key::ArrowUp, "GPL-3.0");
+    // The Tab key goes into the section.
+    expect(Key::Tab, "GPL-3.0");
+    assert!(h.get_by_label("Open").is_focused());
+}
+
+#[test]
+fn the_settings_can_forget_a_computer() {
+    let mut h = connected(demo());
+    h.get_by_role_and_label(Role::Button, "Settings").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Tab, "Computers").click();
+    h.run_steps(3);
+    h.get_all_by_label("Forget pi@raspberry.example").last().unwrap().click();
+    h.run_steps(3);
+    assert!(find(&h, "No saved computers").is_some() && find(&h, "pi@raspberry.example").is_none());
 }
 
 #[test]
@@ -1111,7 +1151,7 @@ fn escape_in_the_settings_does_not_stop_the_scan() {
     h.run_steps(3);
     h.key_press(Key::Escape);
     h.run_steps(3);
-    assert!(find(&h, "Stop").is_some() && find(&h, "Cobra color").is_none());
+    assert!(find(&h, "Stop").is_some() && find(&h, "Cobra color: Green").is_none());
 }
 
 #[test]
@@ -1243,6 +1283,30 @@ fn examine_texts(h: &Harness<'static, App>, place: &str, complete: bool) {
     }
 }
 
+/// The gear is at the same place, and no text or picture is below it.
+fn examine_gear(h: &Harness<'static, App>, place: &str) {
+    let gear = h.get_by_role_and_label(Role::Button, "Settings").rect();
+    let window = h.ctx.content_rect();
+    assert_eq!((window.right() - gear.right(), gear.top() - window.top()), (12.0, 10.0), "{place}");
+    let sign = gear.shrink(4.0);
+    let mut shapes: Vec<_> = h.output().shapes.iter().map(|s| (s.clip_rect, &s.shape)).collect();
+    while let Some((clip, shape)) = shapes.pop() {
+        match shape {
+            Shape::Vec(inner) => shapes.extend(inner.iter().map(|s| (clip, s))),
+            Shape::Text(text) => {
+                let rect = text.visual_bounding_rect().intersect(clip);
+                let covers = rect.is_positive() && rect.intersects(sign);
+                assert!(!covers, "{place}: {:?} is below the gear", text.galley.text());
+            }
+            // The ribbon.
+            Shape::Mesh(mesh) if mesh.vertices.len() > 3000 && place.starts_with("map") => {
+                assert!(!mesh.vertices.iter().any(|v| sign.contains(v.pos)), "{place}: the ribbon is below the gear");
+            }
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn each_screen_fits_each_window() {
     let mut shape = None;
@@ -1251,15 +1315,27 @@ fn each_screen_fits_each_window() {
         let mut h = window(endless(full_disk()), size, Some("/"));
         wait(&mut h, "Stop");
         examine_texts(&h, &place("scan"), true);
+        examine_gear(&h, &place("scan"));
 
         let mut h = window(full_disk(), size, None);
         wait(&mut h, "Macintosh HD");
         examine_texts(&h, &place("start"), true);
+        examine_gear(&h, &place("start"));
+        h.get_by_role_and_label(Role::Button, "Settings").click_accesskit();
+        h.run_steps(3);
+        for section in ["Appearance", "Scan", "Computers", "Privacy", "About"] {
+            h.get_by_role_and_label(Role::Tab, section).click_accesskit();
+            h.run_steps(3);
+            examine_texts(&h, &place(section), false);
+        }
+        h.key_press(Key::Escape);
+        h.run_steps(3);
         h.get_by_label("Scan Macintosh HD").click_accesskit();
         wait(&mut h, "Clean up");
         h.remove_cursor();
         h.run_steps(5);
         examine_texts(&h, &place("map"), true);
+        examine_gear(&h, &place("map"));
 
         // The ribbon has the most cells of all the pictures.
         let meshes = h.output().shapes.iter().filter_map(|s| match &s.shape {
@@ -1285,6 +1361,7 @@ fn each_screen_fits_each_window() {
             h.get_by_label(view).click_accesskit();
             wait(&mut h, text);
             examine_texts(&h, &place(view), false);
+            examine_gear(&h, &place(view));
         }
         h.get_by_label("Duplicates").click_accesskit();
         h.run_steps(3);
@@ -1389,6 +1466,71 @@ fn loads_the_icons_of_visible_apps_only() {
     assert!(LOADED.lock().unwrap().is_empty());
 }
 
+/// A home folder with files that are only in the cloud, and with iCloud Drive.
+fn cloud_folder() -> Harness<'static, App> {
+    let mut engine = demo();
+    engine.scan = |_, _| {
+        let mut tree = Tree::new(Path::new("/Users/demo"));
+        let add = |tree: &mut Tree, parent, name: &str, mb: u64, is_dir| {
+            let entry = Entry { name: name.as_ref(), size: mb * 1_000_000, modified: 1, inode: 1, is_dir };
+            tree.push(parent, &entry)
+        };
+        for name in ["nothing 1", "nothing 2", "nothing 3"] {
+            add(&mut tree, Tree::ROOT, name, 0, true);
+        }
+        add(&mut tree, Tree::ROOT, "Local.zip", 900, false);
+        for (name, is_dir) in [("Thesis.pdf", false), ("Old photos", true)] {
+            let node = add(&mut tree, Tree::ROOT, name, 0, is_dir);
+            tree.set_cloud(node);
+        }
+        let library = add(&mut tree, Tree::ROOT, "Library", 0, true);
+        let drive = add(&mut tree, library, "Mobile Documents", 0, true);
+        add(&mut tree, drive, "Downloaded.key", 300, false);
+        tree.finish();
+        Ok(tree)
+    };
+    scanned(engine)
+}
+
+#[test]
+fn gpu_snapshot_cloud() {
+    let mut h = cloud_folder();
+    h.remove_cursor();
+    h.run_steps(3);
+    save(&mut h, "cloud");
+}
+
+#[test]
+fn files_in_the_cloud_are_not_empty() {
+    const REASON: &str = "It is in the cloud. The removal also deletes it on your other devices.";
+    let mut h = cloud_folder();
+    h.get_by_label("3 empty items, 0 B");
+    h.get_by_label(&format!("Thesis.pdf, In the cloud. Risky: {REASON}"));
+    click(&mut h, "Old photos, In the cloud");
+    h.get_by_label("The content of this folder is only in the cloud.");
+    click(&mut h, "‹ Back");
+
+    let warns = |h: &mut Harness<'static, App>, item: &str| {
+        click(h, &format!("Select {item}"));
+        click(h, "Remove…");
+        wait(h, "Cancel");
+        let warns = find(h, &format!("Risky: {item}. {REASON}")).is_some();
+        click(h, "Cancel");
+        click(h, "Clear");
+        warns
+    };
+    assert!(warns(&mut h, "Thesis.pdf"));
+    assert!(warns(&mut h, "Library"), "a folder around iCloud Drive");
+    assert!(!warns(&mut h, "Local.zip"));
+    for folder in ["Library, ", "Mobile Documents, "] {
+        if h.query_all_by_label_contains("Select Downloaded").next().is_none() {
+            open(&h, folder);
+            h.run_steps(3);
+        }
+    }
+    assert!(warns(&mut h, "Downloaded.key"), "the file is also on this disk");
+}
+
 #[test]
 fn empty_items_are_in_one_row_that_opens() {
     let mut engine = demo();
@@ -1424,11 +1566,21 @@ fn gpu_snapshot_settings() {
         (Theme::Light, vec2(1180.0, 760.0), "light"),
         (Theme::Dark, vec2(480.0, 430.0), "small"),
     ] {
-        let mut h = harness(full_disk(), size, theme, None);
-        wait(&mut h, "Macintosh HD");
+        let mut h = connected(full_disk());
+        h.ctx.set_theme(theme);
+        h.set_size(size);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Settings").hover();
+        h.run_steps(4);
+        save(&mut h, &format!("settings-{name}-gear"));
         ui::open_settings(&h.ctx);
         h.run_steps(4);
-        save(&mut h, &format!("settings-{name}"));
+        for section in ["Appearance", "Scan", "Computers", "Privacy", "About"] {
+            h.get_by_role_and_label(Role::Tab, section).click_accesskit();
+            h.remove_cursor();
+            h.run_steps(4);
+            save(&mut h, &format!("settings-{name}-{}", section.to_lowercase()));
+        }
     }
 }
 

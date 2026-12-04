@@ -78,6 +78,34 @@ secret() {
         (.ssh|.ssh/*|.gnupg|.gnupg/*|Library|Library/Keychains|Library/Keychains/*) echo protected ;;
     esac
 }
+# The places to protect, one in each line: a kind and a path. The paths can go through links, for example
+# `/home -> /data/home`, so the list also has the physical paths. `cd -P` puts the physical path into `PWD`.
+# tree: all its content. home: its keys. parent: the homes in it, also the homes that are not in /etc/passwd.
+places() {
+    { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; } | while IFS= read -r home; do
+        home=${home%/}
+        case $home in (/*) ;; (*) continue ;; esac
+        printf 'home%s\n' "$home"
+        if cd -P -- "$home"; then
+            printf 'home%s\n' "$PWD"
+            for tree in .ssh .gnupg Library/Keychains; do
+                cd -P -- "$home/$tree" && printf 'tree%s\n' "$PWD"
+            done
+        else
+            # The user cannot open this home.
+            [ -L "$home" ] && link=$(readlink -f "$home") && printf 'home%s\n' "$link"
+            cd -P -- "${home%/*}/" && printf 'home%s\n' "${PWD%/}/${home##*/}"
+        fi
+    done
+    for parent in /home /Users /usr/home /var /var/lib /var/services/homes /share/homes; do
+        cd -P -- "$parent" && printf 'parent%s\n' "$PWD"
+    done
+    for tree in /bin /boot /etc /lib /lib64 /sbin /var/db /var/lib/dpkg /Library/Keychains; do
+        cd -P -- "$tree" && printf 'tree%s\n' "$PWD"
+    done
+    # The rules for `/usr` permit a part of it. If it is a link, they do not match.
+    [ -L /usr ] && cd -P /usr && printf 'tree%s\n' "$PWD"
+}
 changed() {
     if stat -c %f / >/dev/null 2>&1; then
         now=$(stat -c '%f %i %Y' "./$name")
@@ -128,7 +156,7 @@ check() {
         fi
     )
     # The lists and `$short` have the same form, without the prefixes of macOS.
-    plain='s/^\/System\/Volumes\/Data\//\//; s/^\/private\//\//'
+    plain='s/^\([a-z]*\)\/System\/Volumes\/Data\//\1\//; s/^\([a-z]*\)\/private\//\1\//'
     nl='
 '
     case $nl$mounts$nl in (*"$nl/$nl"*) ;; (*) echo unknown; return ;; esac
@@ -136,12 +164,24 @@ check() {
         printf '%s\n' "$mounts" | sed "$plain" | while IFS= read -r used; do
             case $used in ("$short"|"$short"/*) echo volume; break ;; esac
         done
-        { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; (cd && pwd -P); } | sed "$plain" | while IFS= read -r used; do
+        # A home on a dead network disk can stop `places`. The loop ends after the first end line, and does not wait.
+        # `exec` closes the error pipe of SSH in the jobs. If not, the connection stays open until their end.
+        (
+            exec 2>/dev/null
+            { places | sed "$plain"; echo end; } &
+            { sleep 15; echo late; } &
+        ) | while IFS= read -r line; do
+            case $line in (end) break ;; (late) echo late; break ;; esac
+            used=/${line#*/}
             case $used in ("$short"|"$short"/*) echo protected; break ;; esac
-            case $short in ("$used"/*) secret "${short#"$used"/}" ;; esac
+            case $short in ("$used"/*) below=${short#"$used"/} ;; (*) continue ;; esac
+            case $line,$below in
+                (tree*) echo protected ;;
+                (home*) secret "$below" ;;
+                (parent*,*/*) secret "${below#*/}" ;;
+                (parent*) echo protected ;;
+            esac
         done
-        # The home directories of macOS are not in /etc/passwd.
-        case $short in (/home/*/*|/Users/*/*) secret "${short#/*/*/}" ;; esac
     )
     [ -z "$found" ] || { printf '%s\n' "${found%%"$nl"*}"; return; }
     if changed; then echo changed; return; fi
@@ -324,8 +364,8 @@ fn run(
 ) -> io::Result<String> {
     // The shell runs the group only after it has all its text: a lost connection cannot cut a command.
     let mut input =
-        b"{ LC_ALL=C; PATH=$PATH:/bin:/usr/bin:/sbin:/usr/sbin; export LC_ALL PATH\nprintf '\\n%s\\n' '".to_vec();
-    input.extend([START, b"'\n", script, b"\nprintf '%s\\n' '", END, b"'\n} </dev/null\n"].concat());
+        b"{ exec </dev/null; LC_ALL=C; PATH=$PATH:/bin:/usr/bin:/sbin:/usr/sbin; export LC_ALL PATH\nprintf '\\n%s\\n' '".to_vec();
+    input.extend([START, b"'\n", script, b"\nprintf '%s\\n' '", END, b"'\n}\n"].concat());
 
     let start = Instant::now();
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
@@ -564,12 +604,16 @@ fn parse_entry(line: &[u8]) -> Option<(RemoteEntry, &[u8])> {
 }
 
 pub fn remove(host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
+    remove_and_record(ssh(host, None), host, root, item, confirmed)
+}
+
+fn remove_and_record(command: Command, host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
     let result = match confirmed {
         Removal::Permanent => {
             // If the app stops, the host continues. The log then still shows the removal.
             let path = clean_to(item.path.as_os_str().as_bytes(), 4096);
             crate::log::event("ssh_remove", &format!("{}:{path}", host.as_str()), "started", "");
-            remove_with(ssh(host, None), root, item)
+            remove_with(command, root, item)
         }
         Removal::Trash => Err(refused("A host has no Trash. Confirm a permanent removal.")),
     };
@@ -607,6 +651,7 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
         b"changed" => Err(refused(CHANGED)),
         b"volume" => Err(refused(VOLUME)),
         b"unknown" => Err(refused("The host did not give a list of its volumes.")),
+        b"late" => Err(refused("The host could not examine its home directories. A network disk can be the cause.")),
         b"missing" => Err(io::Error::new(io::ErrorKind::NotFound, "The host could not find this item.")),
         _ if stderr.contains("ermission denied") => {
             Err(io::Error::other("The SSH user does not have permission to remove all of this item."))
@@ -883,6 +928,25 @@ mod tests {
         assert!(remove(&host, &t.0, &file, Removal::Trash).is_err());
     }
 
+    /// A local shell is in the place of `ssh`, because `ssh` reads the configuration of the user.
+    #[test]
+    fn records_the_start_and_the_result() {
+        let logs = crate::log::test_dir();
+        let t = Temp::new("records");
+        let host = Host::parse("test.invalid").unwrap();
+        let file = item(&t.file("recorded", "x"));
+        let remove = || remove_and_record(t.shell(), &host, &t.0, &file, Removal::Permanent);
+        remove().unwrap();
+        remove().unwrap_err();
+        let log = fs::read_to_string(logs.join("diskobra.jsonl")).unwrap();
+        let target = format!("test.invalid:{}", file.path.display());
+        let rows: Vec<_> = log.lines().filter(|l| l.contains(&target)).collect();
+        assert_eq!(rows.len(), 4);
+        for (row, result) in rows.iter().zip(["started", "ok", "started", "error"]) {
+            assert!(row.contains("ssh_remove") && row.contains(&format!("\"result\":\"{result}\"")), "{row}");
+        }
+    }
+
     /// A false `rm` records its arguments, so a defect in the guard cannot remove a file.
     #[test]
     fn refuses_protected_paths() {
@@ -968,6 +1032,49 @@ mod tests {
         assert!(!record.exists());
         assert!(remove("free").to_string().contains("did not remove"));
         assert!(record.exists());
+    }
+
+    /// The homes in `/etc/passwd` can go through links. A false `cut` gives the homes, and a false `rm` removes nothing.
+    #[test]
+    fn protects_the_physical_paths_of_homes() {
+        let t = Temp::new("homes");
+        let record = t.0.join("record");
+        let program = |name: &str, text: &str| {
+            let path = t.file(&format!("bin/{name}"), &format!("#!/bin/sh\n{text}\n"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        program("rm", &format!("echo \"$@\" >> '{}'", record.display()));
+        program("cut", &format!("echo relative; echo '{0}/link/bob'; echo '{0}/link/closed/'", t.0.display()));
+        for path in ["data/homes/bob/.ssh/x", "data/homes/bob/a", "data/homes/closed/x", "data/keys/x", "data/free"] {
+            t.file(path, "x");
+        }
+        std::os::unix::fs::symlink(t.0.join("data/homes"), t.0.join("link")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("data/keys"), t.0.join("data/homes/bob/.gnupg")).unwrap();
+        let closed = t.0.join("data/homes/closed");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let remove = |path: &str| {
+            let mut command = t.shell();
+            command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
+            remove_with(command, &t.0, &item(&t.0.join(path))).unwrap_err().to_string()
+        };
+        let bob = ["data/homes/bob", "data/homes/bob/.ssh", "data/homes/bob/.ssh/x", "data/homes/bob/.gnupg"];
+        let others = ["link", "data", "data/homes", "data/homes/closed", "data/keys", "data/keys/x"];
+        for path in bob.iter().chain(&others) {
+            assert_eq!(remove(path), PROTECTED, "{path}");
+        }
+        assert!(!record.exists());
+        for path in ["data/free", "data/homes/bob/a"] {
+            assert!(remove(path).contains("did not remove"), "{path}");
+        }
+
+        // A home on a dead network disk: the script refuses after some time. The false `sleep` ends immediately.
+        fs::remove_file(&record).unwrap();
+        program("cut", "/bin/sleep 60");
+        program("sleep", "");
+        let start = Instant::now();
+        assert!(remove("data/free").contains("home directories"));
+        assert!(start.elapsed() < Duration::from_secs(20) && !record.exists());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     struct Server(Child);
@@ -1116,6 +1223,32 @@ mod tests {
             })
             .unwrap();
             assert_eq!(lines, [b"ok"]);
+
+            // `/home` and `/var` can be links to a different disk. `eve` is not in /etc/passwd.
+            let setup = b"mkdir -p /data/home/bob/.ssh /data/home/bob/a /data/home/eve/.ssh /data/people/ann/.ssh
+                [ -d /var/lib/postgresql ] || { mv /var /data/var; ln -s /data/var /var; }; rm -r /home; ln -s /data/home /home; ln -s /data/people /people
+                echo bob:x:8:8::/home/bob:/bin/sh >> /etc/passwd; echo ann:x:7:7::/people/ann:/bin/sh >> /etc/passwd";
+            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
+            let tree = scan_with(shell(), root, &Progress::default()).unwrap();
+            let remove = |path: &str| remove_with(shell(), root, &tree.item(tree.find(Path::new(path)).unwrap()));
+            let paths = [
+                "/data/home",
+                "/data/home/bob",
+                "/data/home/bob/.ssh",
+                "/data/home/eve",
+                "/data/home/eve/.ssh",
+                "/data/people",
+                "/data/people/ann",
+                "/data/people/ann/.ssh",
+                "/data/var",
+                "/data/var/lib",
+                "/data/var/lib/misc",
+            ];
+            // The PostgreSQL image has a volume in `/var`.
+            for path in paths.iter().filter(|p| number == 0 || !p.starts_with("/data/var")) {
+                assert_eq!(remove(path).unwrap_err().to_string(), PROTECTED, "{image} {path}");
+            }
+            remove("/data/home/bob/a").unwrap();
 
             // `root` can write everywhere, so a different user removes a directory that its owner cannot write.
             let setup = b"mkdir -p /srv/user/ro/sub; echo x > /srv/user/ro/sub/x; chown -R 65534 /srv/user; chmod 555 /srv/user/ro /srv/user/ro/sub";

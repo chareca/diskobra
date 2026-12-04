@@ -4,7 +4,7 @@
 //! packages and the bundle IDs are exact. The start of an ID and the name of an app are not.
 //!
 //! All this data comes from the apps, so it is not trusted: it selects only direct entries of known directories in the
-//! tree, and the app does not make a path from it.
+//! tree. For the program of a launch item or a link, the app only reads if it exists.
 
 use crate::cleanup::{ancestors, extension, tidy};
 use crate::scan::SF_DATALESS;

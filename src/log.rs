@@ -4,6 +4,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,13 +12,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// write to the home directory.
 pub static DIR: OnceLock<PathBuf> = OnceLock::new();
 
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Tells if the app could not write an event after its start. Then the log is not complete.
+pub fn failed() -> bool {
+    FAILED.load(Relaxed)
+}
+
 const MAX_BYTES: u64 = 5_000_000;
 
 /// Records one event. `reason` is the cause of the result, or an empty text. The function `level` selects
 /// the level from the result.
 pub fn event(event: &str, target: &str, result: &str, reason: &str) {
     let default = || std::env::home_dir().filter(|_| !cfg!(test)).map(|h| h.join("Library/Logs/Diskobra"));
-    let Some(dir) = DIR.get().cloned().or_else(default) else { return };
+    let Some(dir) = DIR.get().cloned().or_else(default) else {
+        FAILED.fetch_or(!cfg!(test), Relaxed);
+        return;
+    };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let mut line = format!("{{\"timestamp\":\"{}\"", utc(now.as_secs() as i64, now.subsec_millis()));
     for (key, value) in
@@ -26,8 +37,27 @@ pub fn event(event: &str, target: &str, result: &str, reason: &str) {
         line += &format!(",\"{key}\":\"{}\"", escape(value));
     }
     line += "}\n";
-    // A log failure must not stop the action of the user.
-    _ = append(&dir, &line, MAX_BYTES);
+    write(&dir, &line);
+}
+
+/// A log failure must not stop the action of the user.
+fn write(dir: &Path, line: &str) {
+    if append(dir, line, MAX_BYTES).is_err() {
+        FAILED.store(true, Relaxed);
+    }
+}
+
+/// The log of the unit tests. The end of the test process removes it.
+#[cfg(test)]
+pub(crate) fn test_dir() -> &'static Path {
+    extern "C" fn clean() {
+        _ = fs::remove_dir_all(test_dir());
+    }
+    DIR.get_or_init(|| {
+        // SAFETY: `clean` is a function without conditions.
+        unsafe { libc::atexit(clean) };
+        std::env::temp_dir().join(format!("diskobra-logs-{}", std::process::id()))
+    })
 }
 
 fn level(result: &str) -> &'static str {
@@ -88,6 +118,13 @@ mod tests {
     fn a_stop_of_the_user_is_not_an_error() {
         assert_eq!(["ok", "stopped", "canceled"].map(level), ["info"; 3]);
         assert_eq!(["refused", "error", ""].map(level), ["error"; 3]);
+    }
+
+    #[test]
+    fn remembers_a_failure() {
+        assert!(!failed());
+        write(Path::new("/dev/null/logs"), "x\n");
+        assert!(failed());
     }
 
     #[test]

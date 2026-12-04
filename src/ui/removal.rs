@@ -292,14 +292,13 @@ pub fn confirm(
             t("The items use the same space until you empty the Trash."),
             icon,
         );
-        let permanent = part(
-            ui,
-            items,
-            Removal::Permanent,
-            t("Delete permanently"),
-            t("The removal is immediate, without the Trash."),
-            icon,
-        );
+        let folders = items.iter().any(|item| item.kind == Removal::Permanent && item.found.is_dir);
+        let note = if folders {
+            t("The removal is immediate, without the Trash. New files in these folders are also deleted.")
+        } else {
+            t("The removal is immediate, without the Trash.")
+        };
+        let permanent = part(ui, items, Removal::Permanent, t("Delete permanently"), note, icon);
         let mut risks: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
         for item in items {
             item.risks.iter().for_each(|reason| risks.entry(reason).or_default().push(item));
@@ -336,6 +335,9 @@ pub fn confirm(
             };
             let text = text.replace("{n}", &text::count(permanent as u64));
             ui.add(Checkbox::new(accepted, text));
+        }
+        if engine::log::failed() {
+            theme::weak(ui, t("Diskobra could not write its log. This removal is possibly not in it."));
         }
         ui.add_space(10.0);
         let mut answer = Answer::Nothing;

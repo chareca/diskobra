@@ -5,6 +5,7 @@ use super::icons::{self, Icons};
 use super::removal::{self, Answer, State};
 use super::selection::Selection;
 use super::skin::Skin;
+use super::sprites;
 use super::task::Lazy;
 use super::theme::{self, Check};
 use super::wave::Wave;
@@ -400,18 +401,15 @@ impl Results {
         if !self.is_open(block) {
             return;
         }
-        let nodes = &self.blocks[block].nodes;
-        // The largest items are first.
-        let full = nodes.iter().take_while(|&&n| self.tree.size(n) > 0).count();
-        let hide = self.view == View::Map && nodes.len() - full > 1;
-        for (i, &node) in nodes.iter().enumerate() {
-            if hide && i == full {
-                rows.push(Row::Empty((nodes.len() - full) as u32));
-                if !self.show_empty {
-                    return;
-                }
-            }
-            self.add_item(rows, block, node);
+        // Items that are only in the cloud have no size, but they are not empty.
+        let is_empty = |&n: &NodeId| self.view == View::Map && self.tree.size(n) == 0 && !self.tree.is_in_cloud(n);
+        let (empty, full): (Vec<_>, Vec<_>) = self.blocks[block].nodes.iter().copied().partition(is_empty);
+        full.into_iter().for_each(|node| self.add_item(rows, block, node));
+        if empty.len() > 1 {
+            rows.push(Row::Empty(empty.len() as u32));
+        }
+        if empty.len() == 1 || self.show_empty {
+            empty.into_iter().for_each(|node| self.add_item(rows, block, node));
         }
     }
 
@@ -423,7 +421,7 @@ impl Results {
         }
         let (mut count, mut bytes) = (0, 0);
         for child in self.tree.children(node) {
-            if self.open.contains(&child) || self.part(child).is_some() {
+            if self.open.contains(&child) || self.part(child).is_some() || self.is_only_in_cloud(child) {
                 self.add_item(rows, block, child);
             } else {
                 count += 1;
@@ -433,6 +431,10 @@ impl Results {
         if count > 0 {
             rows.push(Row::Small(node, count, bytes));
         }
+    }
+
+    fn is_only_in_cloud(&self, node: NodeId) -> bool {
+        self.tree.size(node) == 0 && self.tree.is_in_cloud(node)
     }
 
     /// The part of a node that has its own color.
@@ -649,15 +651,12 @@ impl Results {
         let mut action = None;
         let busy = self.removal.is_busy();
         ui.add_enabled_ui(!busy, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            super::beside_gear(ui, |ui| {
                 if theme::link(ui, t("‹ Disks")).clicked() {
                     action = Some(Action::Back);
                 }
                 if theme::link(ui, t("Scan again")).clicked() {
                     action = Some(Action::Scan(self.target.clone(), self.view));
-                }
-                if theme::link(ui, t("Settings")).clicked() {
-                    action = Some(Action::Settings);
                 }
             });
             if self.denied > 0 {
@@ -841,6 +840,7 @@ impl Results {
         }
         ui.label(match self.view {
             _ if loading => t("Searching…"),
+            View::Map if self.tree.is_in_cloud(self.dir) => t("The content of this folder is only in the cloud."),
             View::Map => t("This folder is empty."),
             View::CleanUp => t("There is nothing to clean up."),
             View::Large => t("No large files match this filter."),
@@ -1160,7 +1160,8 @@ impl Results {
         }
         let rect = rect.with_min_x(rect.left() + indent);
         let name = self.name(node);
-        let size = text::size(self.tree.size(node));
+        let cloud = self.is_only_in_cloud(node);
+        let size = if cloud { t("In the cloud").to_owned() } else { text::size(self.tree.size(node)) };
         let is_dir = self.tree.is_dir(node);
 
         let parts = plain.then(|| self.node_parts(node));
@@ -1169,7 +1170,8 @@ impl Results {
         let acts = !busy && (is_dir || self.is_local());
         let response =
             ui.interact(target, ui.scope_id().with("open"), if busy { Sense::hover() } else { Sense::click() });
-        let risk = (!b.certain).then(|| risk_text(&b.note));
+        // A removal of such a file has an effect on all the devices.
+        let risk = if cloud { Some(t(SYNCED)) } else { (!b.certain).then_some(b.note.as_str()) }.map(risk_text);
         let end = risk.as_ref().map_or(String::new(), |risk| format!(". {risk}"));
         response.widget_info(|| WidgetInfo::labeled(Role::Button, acts, format!("{name}, {size}{end}")));
         let active = response.hovered() || response.has_focus();
@@ -1226,7 +1228,11 @@ impl Results {
         }
         let places = self.view != View::Map;
         let y = if places { rect.top() + 5.0 } else { rect.top() + 8.0 };
-        let right = numbers(ui, pos2(rect.right(), y + 1.0), &size);
+        let mut right = numbers(ui, pos2(rect.right(), y + 1.0), &size);
+        if cloud {
+            sprites::icon(ui, sprites::CLOUD, pos2(right - 15.0, y + 10.0), 1.5, |_| p.weak);
+            right -= 28.0;
+        }
         let shown = if is_dir { format!("{name}/") } else { name };
         let shown = theme::line(ui, &shown, TextStyle::Body, p.text, right - x - 12.0);
         ui.painter().galley(pos2(x, y), shown, p.text);
@@ -1385,6 +1391,17 @@ impl Results {
                 risks.entry(item).or_default().insert(reason);
             }
         }
+        // The same for an item that is on this disk and in the cloud, and for a folder around it.
+        let library = self.engine.home.iter().map(|home| home.join("Library"));
+        let clouds = library.flat_map(|l| [l.join("Mobile Documents"), l.join("CloudStorage")]);
+        let clouds: Vec<_> = clouds.filter(|_| self.is_local()).collect();
+        for &node in &nodes {
+            let path = self.tree.path(node);
+            let contains = || clouds.iter().any(|cloud| cloud.starts_with(&path) && self.tree.find(cloud).is_some());
+            if self.is_local() && (self.tree.is_in_cloud(node) || engine::is_synced(&path) || contains()) {
+                risks.entry(node).or_default().insert(t(SYNCED));
+            }
+        }
         let (source, top) = (&self.target.source, self.selection.top());
         let state = State::check(ctx, &self.engine, source, &self.tree, top, &copies, &risks);
         self.removal = state;
@@ -1516,6 +1533,7 @@ fn check_id(row: Row) -> Id {
     })
 }
 
+const SYNCED: &str = "It is in the cloud. The removal also deletes it on your other devices.";
 const DOUBTFUL: &str = "Open and examine each item before you select it. Diskobra cannot know if you need it.";
 
 fn risk_text(reason: &str) -> String {
@@ -1563,7 +1581,7 @@ pub fn show_in_finder(path: &Path) {
     open(&["-R".as_ref(), "--".as_ref(), path]);
 }
 
-fn open(args: &[&Path]) {
+pub fn open(args: &[&Path]) {
     // `open` shows its own error to the user.
     if let Ok(mut child) = Command::new("/usr/bin/open").args(args).spawn() {
         std::thread::spawn(move || child.wait());

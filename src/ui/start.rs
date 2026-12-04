@@ -10,7 +10,7 @@ use engine::i18n::t;
 use engine::remote::Host;
 use engine::volumes::{Kind, Volume};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 type Connection = (Host, Task<io::Result<Vec<Volume>>>);
 
@@ -29,6 +29,7 @@ pub struct Start {
     address: String,
     host_error: Option<String>,
     pub hosts: Vec<String>,
+    home: Option<PathBuf>,
     /// The height of the controls in the last frame.
     height: f32,
     pub error: Option<String>,
@@ -48,6 +49,7 @@ impl Start {
             address: String::new(),
             host_error: None,
             hosts,
+            home: engine.home.clone(),
             height: 0.0,
             error: None,
         };
@@ -138,8 +140,13 @@ impl Start {
             texts.push(caption(ui, display, pitch, DIGITS, &number, &unit, &detail).into());
         }
         wave.paint(ui, display, texts, 1.0, motion);
+        let beside = side.top() == display.top();
         super::chrome(ui, side, 0.0, |ui| {
-            let height = ui.available_height();
+            if beside {
+                // The list scrolls below the gear, not behind it.
+                ui.add_space(24.0);
+            }
+            let height = ui.available_height() - if beside { 24.0 } else { 0.0 };
             let area = ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 // The content is in the middle of a large window.
                 let space = ((height - self.height) / 2.0).max(0.0).round();
@@ -162,13 +169,7 @@ impl Start {
     /// The disks, and the button that scans the selected one.
     fn disk_list(&mut self, ui: &mut Ui, disks: &[(Target, Volume)]) -> Option<Action> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            theme::wordmark(ui);
-            ui.add_space(8.0);
-            if theme::link(ui, t("Settings")).clicked() {
-                action = Some(Action::Settings);
-            }
-        });
+        theme::wordmark(ui);
         ui.add_space(14.0);
         if let Some(error) = &self.error {
             ui.add(Label::new(RichText::new(error).color(theme::palette(ui).accent)).wrap());
@@ -243,11 +244,7 @@ impl Start {
                 });
             }
             if let Some(i) = forget {
-                let name = self.hosts.remove(i);
-                self.remote.retain(|(host, _)| host.as_str() != name);
-                for task in [&mut self.connecting, &mut self.refreshing] {
-                    task.take_if(|(host, _)| host.as_str() == name);
-                }
+                self.forget(i);
             }
         }
         theme::weak(ui, t("Diskobra uses your SSH keys. It does not ask for passwords."));
@@ -255,6 +252,19 @@ impl Start {
             self.connect(ui.ctx(), engine, &address);
         }
         action
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// Removes a saved computer, with its disks and its connections.
+    pub fn forget(&mut self, host: usize) {
+        let name = self.hosts.remove(host);
+        self.remote.retain(|(host, _)| host.as_str() != name);
+        for task in [&mut self.connecting, &mut self.refreshing] {
+            task.take_if(|(host, _)| host.as_str() == name);
+        }
     }
 
     fn connect(&mut self, ctx: &Context, engine: &Engine, address: &str) {

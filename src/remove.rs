@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::{env, fs, io, mem};
+use std::{env, fs, io, mem, thread};
 use trash::TrashContext;
 use trash::macos::{DeleteMethod, TrashContextExtMacos};
 
@@ -348,6 +348,25 @@ fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()>
     unlink(parent, name, libc::AT_REMOVEDIR)
 }
 
+/// A directory with its content only in the cloud gives an error: macOS has no public function that removes it without a
+/// download of its list. This function uses its own thread, because the policy against downloads stays active until the end of the thread.
+fn remove_without_download(found: &Found) -> io::Result<()> {
+    let remove = || {
+        crate::scan::forbid_downloads()?;
+        remove_at(&found.parent, &found.name, &found.stat)
+    };
+    thread::scope(|s| s.spawn(remove).join())
+        .unwrap_or_else(|_| Err(io::Error::other("The removal stopped because of an internal error.")))
+        .map_err(explain)
+}
+
+fn explain(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::EDEADLK) => io::Error::other("A part of this item is only in the cloud. Remove it in Finder."),
+        _ => error,
+    }
+}
+
 /// Tells if the item is still as the scan found it.
 pub fn is_unchanged(root: &Path, item: &Item) -> bool {
     Found::new(root, item).is_ok()
@@ -379,7 +398,7 @@ fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -
     crate::log::event(event, &target, "started", "");
     let result = match confirmed {
         Removal::Trash => move_to_trash(&path),
-        Removal::Permanent => remove_at(&found.parent, &found.name, &found.stat),
+        Removal::Permanent => remove_without_download(&found),
     };
     match &result {
         Ok(()) => crate::log::event(event, &target, "ok", ""),
@@ -537,9 +556,15 @@ mod tests {
     }
 
     #[test]
+    fn explains_an_item_in_the_cloud() {
+        let error = explain(io::Error::from_raw_os_error(libc::EDEADLK));
+        assert!(error.to_string().contains("in the cloud"));
+        assert_eq!(explain(io::Error::from_raw_os_error(libc::EACCES)).raw_os_error(), Some(libc::EACCES));
+    }
+
+    #[test]
     fn records_the_start_and_the_result() {
-        let logs =
-            crate::log::DIR.get_or_init(|| env::temp_dir().join(format!("diskobra-logs-{}", std::process::id())));
+        let logs = crate::log::test_dir();
         let t = Temp::new("records");
         let file = t.file("home/.Trash/recorded");
         t.remove(&file, Removal::Permanent).unwrap();
@@ -651,7 +676,8 @@ mod tests {
             dir = open_at(dir.as_raw_fd(), c"d", 0).unwrap();
         }
         drop(dir);
-        let remove = || t.remove(&top, Removal::Permanent).unwrap();
+        let found = Found::new(&t.0, &t.item(&top)).unwrap();
+        let remove = || remove_at(&found.parent, &found.name, &found.stat).unwrap();
         // A recursive removal needs more than this stack.
         std::thread::scope(|s| {
             std::thread::Builder::new().stack_size(128 << 10).spawn_scoped(s, remove).unwrap();

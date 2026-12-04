@@ -42,6 +42,7 @@ struct Node {
     files: u32,
     is_dir: bool,
     removed: bool,
+    cloud: bool,
 }
 
 /// A scanner adds the nodes with `push`, parents first. Then it calls `finish`.
@@ -74,6 +75,7 @@ impl Tree {
             files: u32::from(!entry.is_dir),
             is_dir: entry.is_dir,
             removed: false,
+            cloud: false,
         });
         self.names.extend_from_slice(name);
         id
@@ -86,6 +88,11 @@ impl Tree {
         id
     }
 
+    /// Call this before `finish`: the content of this node is only in the cloud, so its size is 0.
+    pub fn set_cloud(&mut self, id: NodeId) {
+        self.nodes[id as usize].cloud = true;
+    }
+
     /// Adds the sizes to the parents and puts the largest children first.
     pub fn finish(&mut self) {
         // A growing list can keep twice the memory that it needs.
@@ -93,12 +100,13 @@ impl Tree {
         self.names.shrink_to_fit();
         // A parent always has a lower ID than its children.
         for id in (1..self.nodes.len()).rev() {
-            let (size, files, parent) = {
+            let (size, files, cloud, parent) = {
                 let n = &self.nodes[id];
-                (n.size, n.files, n.parent as usize)
+                (n.size, n.files, n.cloud, n.parent as usize)
             };
             self.nodes[parent].size += size;
             self.nodes[parent].files += files;
+            self.nodes[parent].cloud |= cloud;
         }
         let mut children = Vec::new();
         for id in 0..self.nodes.len() as NodeId {
@@ -145,6 +153,11 @@ impl Tree {
 
     pub fn is_dir(&self, id: NodeId) -> bool {
         self.node(id).is_dir
+    }
+
+    /// True if this node, or something in it, is only in the cloud. It is not empty, also if its size is 0.
+    pub fn is_in_cloud(&self, id: NodeId) -> bool {
+        self.node(id).cloud
     }
 
     pub fn is_removed(&self, id: NodeId) -> bool {
@@ -239,6 +252,19 @@ mod tests {
         let y = t.find(Path::new("/r/a/y")).unwrap();
         assert_eq!(t.path(y), Path::new("/r/a/y"));
         assert_eq!(t.find(Path::new("/other")), None);
+    }
+
+    #[test]
+    fn a_directory_with_cloud_content_is_not_empty() {
+        let mut t = Tree::new(Path::new("/r"));
+        let add = |t: &mut Tree, parent, is_dir| {
+            t.push(parent, &Entry { name: OsStr::new("n"), size: 0, modified: 1, inode: 1, is_dir })
+        };
+        let (drive, local) = (add(&mut t, Tree::ROOT, true), add(&mut t, Tree::ROOT, true));
+        let document = add(&mut t, drive, false);
+        t.set_cloud(document);
+        t.finish();
+        assert!(t.is_in_cloud(document) && t.is_in_cloud(drive) && !t.is_in_cloud(local));
     }
 
     #[test]

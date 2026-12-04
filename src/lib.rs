@@ -36,6 +36,12 @@ pub struct Progress {
     pub cancel: AtomicBool,
 }
 
+/// True if a cloud service keeps this file the same on all the devices of the user. A removal also removes it there.
+pub fn is_synced(path: &Path) -> bool {
+    let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
+    parts.windows(2).any(|p| p[0] == "Library" && (p[1] == "Mobile Documents" || p[1] == "CloudStorage"))
+}
+
 /// Nodes that the user can remove together.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -77,5 +83,16 @@ impl Source {
             Self::Local(root) => remove::is_unchanged(root, item),
             Self::Remote(..) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn knows_the_directories_of_cloud_services() {
+        let is_synced = |path: &str| super::is_synced(path.as_ref());
+        assert!(is_synced("/Users/a/Library/Mobile Documents/com~apple~CloudDocs/b"));
+        assert!(is_synced("/Users/a/Library/CloudStorage/Dropbox/b"));
+        assert!(!is_synced("/Users/a/Documents/Mobile Documents"));
     }
 }

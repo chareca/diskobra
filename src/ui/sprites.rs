@@ -5,7 +5,7 @@ use super::skin::Skin;
 use eframe::egui::*;
 
 /// A picture: one text for each row. A point is an empty cell.
-type Sprite = &'static [&'static str];
+pub type Sprite = &'static [&'static str];
 
 const HAT: Sprite = &[
     "..........hhhh....hhhh........",
@@ -25,6 +25,121 @@ const HAT: Sprite = &[
 
 /// The brim cuts the eye. It becomes lower to the front.
 const EYE: Sprite = &["oWo.......", ".oWWWWo...", "..oWWWWWWo", "....ooWWWo"];
+
+/// The gear of the settings, and the gear after one step.
+pub const GEAR: Sprite = &[
+    ".......###.......",
+    ".......###.......",
+    "...#...###...#...",
+    "..#############..",
+    "...###########...",
+    "...###########...",
+    "...####...####...",
+    "######.....######",
+    "######.....######",
+    "######.....######",
+    "...####...####...",
+    "...###########...",
+    "...###########...",
+    "..#############..",
+    "...#...###...#...",
+    ".......###.......",
+    ".......###.......",
+];
+pub const GEAR_TURNED: Sprite = &[
+    "....###...###....",
+    "....###...###....",
+    "....#########....",
+    "....#########....",
+    "#################",
+    "#################",
+    "#######...#######",
+    "..####.....####..",
+    "..####.....####..",
+    "..####.....####..",
+    "#######...#######",
+    "#################",
+    "#################",
+    "....#########....",
+    "....#########....",
+    "....###...###....",
+    "....###...###....",
+];
+
+/// The content is only in the cloud.
+pub const CLOUD: Sprite =
+    &["....###.....", "..##...#....", ".#......###.", "#..........#", "#..........#", ".##########."];
+
+/// The icons of the settings.
+pub const HAT_ICON: Sprite = &[
+    "....##.##....",
+    "...#######...",
+    "...#######...",
+    "...#######...",
+    "...#######...",
+    "#...........#",
+    "#############",
+    ".###########.",
+];
+pub const LENS_ICON: Sprite = &[
+    "..####.....",
+    ".#....#....",
+    "#......#...",
+    "#......#...",
+    "#......#...",
+    "#......#...",
+    ".#....#....",
+    "..######...",
+    "......###..",
+    ".......###.",
+    "........##.",
+];
+pub const SCREEN_ICON: Sprite = &[
+    "#############",
+    "#...........#",
+    "#.##........#",
+    "#...#.......#",
+    "#.##..###...#",
+    "#...........#",
+    "#############",
+    ".....###.....",
+    "...#######...",
+];
+pub const LOCK_ICON: Sprite = &[
+    "...###...",
+    "..#...#..",
+    ".#.....#.",
+    ".#.....#.",
+    "#########",
+    "#########",
+    "####.####",
+    "####.####",
+    "#########",
+    "#########",
+];
+pub const INFO_ICON: Sprite = &[
+    "...#####...",
+    "..#.....#..",
+    ".#...#...#.",
+    "#.........#",
+    "#....#....#",
+    "#....#....#",
+    "#....#....#",
+    ".#...#...#.",
+    "..#.....#..",
+    "...#####...",
+];
+pub const CROSS: Sprite = &[
+    "#.......#",
+    ".#.....#.",
+    "..#...#..",
+    "...#.#...",
+    "....#....",
+    "...#.#...",
+    "..#...#..",
+    ".#.....#.",
+    "#.......#",
+];
 
 /// The types of files, with their color.
 const FILES: [(Color32, Sprite); 15] = [
@@ -278,6 +393,16 @@ fn draw(mesh: &mut Mesh, sprite: Sprite, at: Pos2, side: f32, mirror: bool, colo
             mesh.add_colored_rect(Rect::from_min_size(min, Vec2::splat(side)), color(key));
         }
     }
+}
+
+/// Draws a picture around its center.
+pub fn icon(ui: &Ui, sprite: Sprite, center: Pos2, side: f32, color: impl Fn(u8) -> Color32) {
+    let px = 1.0 / ui.pixels_per_point();
+    let side = (side / px).round().max(1.0) * px;
+    let corner = center - vec2(sprite[0].len() as f32, sprite.len() as f32) * side / 2.0;
+    let mut mesh = Mesh::default();
+    draw(&mut mesh, sprite, ((corner.to_vec2() / px).round() * px).to_pos2(), side, false, color);
+    ui.painter().add(mesh);
 }
 
 /// The head of the snake.

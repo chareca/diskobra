@@ -61,17 +61,7 @@ struct Scan<'a> {
 pub fn scan(root: &Path, progress: &Progress) -> io::Result<Tree> {
     let mounts = mounts_below(&root.canonicalize()?, &volumes::mounted());
     raise_open_file_limit();
-    let scan = Scan {
-        state: Mutex::new(State {
-            tree: Tree::new(root),
-            jobs: vec![Job { parent: None, node: Tree::ROOT, mounts }],
-            busy: 0,
-            links: HashSet::new(),
-            root_error: None,
-        }),
-        wake: Condvar::new(),
-        progress,
-    };
+    let scan = Scan::new(root, mounts, progress);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -115,19 +105,34 @@ fn raise_open_file_limit() {
     }
 }
 
-impl Scan<'_> {
-    fn work(&self) {
-        // A read of a dataless directory on this thread must fail. If not, iCloud downloads its content.
-        // SAFETY: the call has no pointer and changes only this thread.
-        let policy = unsafe {
-            setiopolicy_np(
-                IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-                IOPOL_SCOPE_THREAD,
-                IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
-            )
+/// After this call, a read of a dataless directory on this thread fails. If not, iCloud downloads its content.
+pub(crate) fn forbid_downloads() -> io::Result<()> {
+    // SAFETY: the call has no pointer and changes only this thread.
+    let policy = unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_THREAD,
+            IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+        )
+    };
+    if policy == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+impl<'a> Scan<'a> {
+    fn new(root: &Path, mounts: Vec<PathBuf>, progress: &'a Progress) -> Self {
+        let state = State {
+            tree: Tree::new(root),
+            jobs: vec![Job { parent: None, node: Tree::ROOT, mounts }],
+            busy: 0,
+            links: HashSet::new(),
+            root_error: None,
         };
-        if policy != 0 {
-            self.state.lock().unwrap().root_error = Some(io::Error::last_os_error());
+        Self { state: Mutex::new(state), wake: Condvar::new(), progress }
+    }
+
+    fn work(&self) {
+        if let Err(error) = forbid_downloads() {
+            self.state.lock().unwrap().root_error = Some(error);
             return;
         }
         let mut buffer = vec![0; BUFFER];
@@ -193,6 +198,9 @@ impl Scan<'_> {
             let node = state
                 .tree
                 .push(job.node, &Entry { name, size, modified: meta.modified, inode: meta.id, is_dir: meta.is_dir });
+            if meta.dataless {
+                state.tree.set_cloud(node);
+            }
             if !meta.is_dir {
                 files += 1;
                 bytes += size;
@@ -484,5 +492,45 @@ mod tests {
         }
         assert_eq!(parse(&[0; 4]), None);
         assert_eq!(take_record(&mut &only_name[..20]), None);
+    }
+
+    #[test]
+    fn keeps_cloud_files_in_the_cloud() {
+        unsafe extern "C" {
+            fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
+        }
+        let policy = std::thread::spawn(|| {
+            forbid_downloads().unwrap();
+            // SAFETY: the call has no pointer.
+            unsafe { getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD) }
+        });
+        assert_eq!(policy.join().unwrap(), IOPOL_MATERIALIZE_DATALESS_FILES_OFF);
+
+        // A record with all the attributes of a dataless directory.
+        let common = libc::ATTR_CMN_NAME
+            | libc::ATTR_CMN_OBJTYPE
+            | libc::ATTR_CMN_MODTIME
+            | libc::ATTR_CMN_FLAGS
+            | libc::ATTR_CMN_FILEID;
+        let mut record = vec![0; 4];
+        record.extend([common, 0, 0, 0, 0, 40, 2, VDIR].iter().flat_map(|v| v.to_ne_bytes()));
+        record.extend([7_i64.to_ne_bytes(), [0; 8]].concat());
+        record.extend(SF_DATALESS.to_ne_bytes());
+        record.extend(9_u64.to_ne_bytes());
+        record.extend(b"d\0");
+        let (name, meta) = parse(&record).unwrap();
+        let meta = meta.unwrap();
+        assert_eq!(meta, Meta { size: 0, modified: 7, id: 9, links: 1, is_dir: true, dataless: true });
+
+        let progress = Progress::default();
+        let scan = Scan::new(Path::new("/r"), Vec::new(), &progress);
+        let job = scan.state.lock().unwrap().jobs.pop().unwrap();
+        let dir = Arc::new(OwnedFd::from(File::open(std::env::temp_dir()).unwrap()));
+        let local = Meta { dataless: false, id: 10, ..meta };
+        scan.add(&job, &dir, &[(name, meta), (c"local", local)]);
+        let state = scan.state.into_inner().unwrap();
+        assert_eq!(state.jobs.len(), 1, "the scan reads only the local directory");
+        let cloud = state.tree.find(Path::new("/r/d")).unwrap();
+        assert!(state.tree.is_in_cloud(cloud));
     }
 }

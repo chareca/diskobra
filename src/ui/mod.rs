@@ -103,7 +103,6 @@ pub enum Action {
     Back,
     /// The free space of the disk changed.
     Refresh,
-    Settings,
 }
 
 enum Screen {
@@ -175,7 +174,6 @@ impl App {
                 let task = Task::start(ctx, move |progress| scan(&source, progress));
                 self.screen = Screen::Scan { target, view, task, snake: Snake::new() };
             }
-            Action::Settings => self.settings.open = true,
             Action::Refresh => {
                 if let Screen::Results(results) = &self.screen {
                     self.start.refresh_disk(ctx, &self.engine, &results.target.source);
@@ -276,7 +274,12 @@ impl eframe::App for App {
         if let Some(action) = action {
             self.act(ui.ctx(), action);
         }
-        self.settings.show(ui.ctx(), &mut self.skin, motion);
+        let all = ui.max_rect();
+        let black = matches!(self.screen, Screen::Scan { .. }) || panes(all).1.top() > all.top();
+        if settings::gear(ui, black, motion) {
+            self.settings.open();
+        }
+        self.settings.show(ui.ctx(), &mut self.skin, &mut self.start, motion);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -384,6 +387,15 @@ fn chrome<R>(ui: &mut Ui, side: Rect, shift: f32, content: impl FnOnce(&mut Ui) 
         ui.scope_builder(UiBuilder::new().max_rect(column), content).inner
     })
     .inner
+}
+
+/// The first row of the chrome does not go below the gear.
+fn beside_gear(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    let gear = settings::gear_place(ui.ctx().content_rect());
+    let row = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 30.0));
+    let space = if row.y_range().intersects(gear.y_range()) { (row.right() - gear.left() + 8.0).max(0.0) } else { 0.0 };
+    let width = row.width() - space;
+    ui.allocate_ui_with_layout(vec2(width, 30.0), Layout::left_to_right(Align::Center).with_main_wrap(true), content);
 }
 
 /// True if the user cancels.

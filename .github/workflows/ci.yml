@@ -27,6 +27,8 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # The images of the GPU of the runner can be different, so CI skips the tests with this name.
       - run: cargo test --locked -- --skip gpu_snapshot
+      # The tests of the removal on disk images. The runner has no Docker for works_with_linux.
+      - run: cargo test --locked --lib -- --ignored --skip works_with_linux
       - run: cargo build --release --locked
 
   secrets-and-licenses:
