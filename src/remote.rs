@@ -82,10 +82,12 @@ above() {
 }
 examine() {
     [ / -ef /. ] || say unknown
-    home=$(cd -P -- "$HOME" && echo "$PWD")
-    case ${home:=$HOME} in (/*) ;; (*) say unknown ;; esac
-    for keys in "$home/.ssh" "$home/.gnupg" "$home/Library/Keychains"; do
-        if above "$keys" "$path" || above "$real" "$keys"; then say protected; fi
+    case $HOME in (/*) ;; (*) say unknown ;; esac
+    for keys in "$HOME" "$HOME/.ssh" "$HOME/.gnupg" "$HOME/Library/Keychains"; do
+        there=$(cd -P -- "$keys" && echo "$PWD")
+        [ -n "$there" ] || [ ! -d "$keys" ] || say unknown
+        if above "$keys" "$path" || above "$there" "$path"; then say protected; fi
+        if [ "$keys" != "$HOME" ] && above "$real" "$keys"; then say protected; fi
         # `-ef` follows a link, and its target can be missing.
         if [ "${keys##*/}" = "$name" ] && [ "${keys%/*}/" -ef "$real" ]; then say protected; fi
     done
@@ -94,11 +96,14 @@ examine() {
     set -- $(stat $option "$fields" . "./$name")
     case $#,$6 in (8,4???) now=dir ;; (8,????) now=file ;; (*) say unknown ;; esac
     [ $now = "$kind" ] || say changed
+    # A Btrfs subvolume is not in the list of volumes. `find` also writes the directory where a different device starts.
+    # It comes before the list, because it can mount an NFS directory that the server has on a different disk.
+    list=$({ find "./$name" -xdev -type d -exec stat $option %d {} +; [ $? -le 1 ] && echo end; } | sort -u)
+    case $kind,$list in (file,end|dir,"$1${nl}end") ;; (*[0-9]*end) say volume ;; (*) say unknown ;; esac
     case $(uname -s) in
         (Linux)
             # FAT, exFAT and FUSE can give a new inode to the same item.
             case $(stat -f -c %t .) in (4d44|2011bab0|65735546) now=time ;; esac
-            [ $kind = file ] || [ "$1" = "$5" ] || say volume
             # The kernel writes a backslash, a space and a tab as octal numbers.
             list=$nl$(cut -d ' ' -f 2 /proc/self/mounts && printf '\nend')
             code=$(printf '%s\n' "$path" | sed 's/\\/\\134/g; s/ /\\040/g; s/[[:blank:]]/\\011/g')
@@ -108,15 +113,12 @@ examine() {
                 (*"$nl/$nl"*"${nl}end") ;;
                 (*) say unknown ;;
             esac ;;
-        (?*)
-            list=$({ find "./$name" -xdev -type d -exec stat $option %d {} +; [ $? -le 1 ] && echo end; } | sort -u)
-            case $kind,$list in (file,end|dir,"$1${nl}end") ;; (*[0-9]*end) say volume ;; (*) say unknown ;; esac ;;
-        (*) say unknown ;;
+        ('') say unknown ;;
     esac
     case $now,$7,$8 in (dir,"$inode",*|file,"$inode","$modified"|time,*,"$modified") ;; (*) say changed ;; esac
 }
 check() {
-    case $(id -u) in (''|0|*[!0-9]*) echo root; return ;; esac
+    case $(id -u) in (0) echo root; return ;; (''|*[!0-9]*) echo unknown; return ;; esac
     nl='
 '
     cd -P -- "$root" && top=${PWD#/System/Volumes/Data} && cd -P -- "./$parent" && real=$PWD || { echo missing; return; }
@@ -1003,10 +1005,26 @@ mod tests {
         program("linux", "uname", "echo Linux");
         program("linux", "rm", &rm);
         assert!(remove("linux", &dir).contains("could not examine"));
-        for (bin, text) in [("root", "echo 0"), ("nobody", "exit 1"), ("text", "echo root")] {
+        for (bin, text, error) in [
+            ("root", "echo 0", "as root over SSH"),
+            ("nobody", "exit 1", "could not examine"),
+            ("text", "echo root", "could not examine"),
+        ] {
             program(bin, "id", text);
             program(bin, "rm", &rm);
-            assert!(remove(bin, &dir).contains("as root over SSH"), "{text}");
+            assert!(remove(bin, &dir).contains(error), "{text}");
+        }
+        // A check on a dead network disk does not end. The false `sleep` ends immediately.
+        program("late", "stat", "/bin/sleep 60");
+        program("late", "sleep", "");
+        program("late", "rm", &rm);
+        assert!(remove("late", &dir).contains("too much time"));
+        // Without a home directory, the script does not know the keys.
+        program("home", "rm", &rm);
+        for home in ["", "relative"] {
+            let mut command = t.shell();
+            command.env("HOME", home).env("PATH", format!("{}:/usr/bin:/bin", t.0.join("home").display()));
+            assert!(remove_with(command, &t.0, &dir).unwrap_err().to_string().contains("could not examine"));
         }
         assert!(!record.exists() && file.path.exists());
     }
@@ -1024,6 +1042,19 @@ mod tests {
             command.env("HOME", t.0.join(home));
             let error = remove_with(command, root, &item(&root.join("svc/.ssh"))).unwrap_err();
             assert_eq!(error.to_string(), PROTECTED, "{root:?} {home}");
+        }
+    }
+
+    #[test]
+    fn protects_the_targets_of_linked_keys() {
+        let t = Temp::new("keys");
+        for (keys, target) in [(".ssh", "data/keys/ssh"), (".gnupg", "other/gnupg")] {
+            t.file(&format!("{target}/x"), "x");
+            std::os::unix::fs::symlink(t.0.join(target), t.0.join("home").join(keys)).unwrap();
+        }
+        for path in ["data", "data/keys", "data/keys/ssh", "data/keys/ssh/x", "other", "other/gnupg"] {
+            let error = remove_with(t.shell(), &t.0, &item(&t.0.join(path))).unwrap_err();
+            assert_eq!(error.to_string(), PROTECTED, "{path}");
         }
     }
 
@@ -1169,11 +1200,17 @@ mod tests {
             assert!(remove(root(), "/data/a").unwrap_err().contains("as root over SSH"), "{image}");
             for program in ["cut", "id", "sed", "stat", "uname"] {
                 let error = remove(shell("1234", &format!("/data/false/{program}:")), "/data/a").unwrap_err();
-                let text = if program == "id" { "as root over SSH" } else { "could not examine" };
-                assert!(error.contains(text), "{image} {program}: {error}");
+                assert!(error.contains("could not examine"), "{image} {program}: {error}");
             }
             for path in ["/data/my disk 7", "/data/tab\tdisk", "/data/up\t", disk, "/data"] {
                 assert_eq!(remove(user(), path).unwrap_err(), VOLUME, "{image} {path}");
+            }
+            // A Btrfs subvolume has its own device, but it is not in the list of volumes. This false `cut` hides all volumes.
+            let hide = b"mkdir /data/false/hide; printf '#!/bin/sh\\necho /\\n' > /data/false/hide/cut; chmod +x /data/false/hide/cut";
+            run(root(), hide, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
+            for path in ["/data/up\t", disk] {
+                let error = remove(shell("1234", "/data/false/hide:"), path).unwrap_err();
+                assert_eq!(error, VOLUME, "{image} {path}");
             }
             for path in ["/home", "/home/pi", "/home/pi/.ssh", "/home/pi/.gnupg"] {
                 assert_eq!(remove(user(), path).unwrap_err(), PROTECTED, "{image} {path}");
