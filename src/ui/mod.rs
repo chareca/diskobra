@@ -300,6 +300,8 @@ fn failure(error: &io::Error) -> String {
         io::ErrorKind::NotFound => t("This item does not exist."),
         io::ErrorKind::NotADirectory => t("Select a folder, not a file."),
         io::ErrorKind::PermissionDenied => t("macOS does not permit access."),
+        // The scan does not download files.
+        io::ErrorKind::Deadlock => t("The content of this folder is only in the cloud. Open it in Finder first."),
         _ => t("The disk or the system reported an error. Make sure that the disk is connected, then try again."),
     };
     text.into()

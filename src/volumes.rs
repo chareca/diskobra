@@ -120,6 +120,7 @@ fn startup_name() -> Option<String> {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFURLVolumeIsInternalKey: *const c_void;
+    static kCFURLIsUbiquitousItemKey: *const c_void;
     fn CFURLCreateFromFileSystemRepresentation(
         allocator: *const c_void,
         path: *const u8,
@@ -138,22 +139,38 @@ unsafe extern "C" {
 
 /// Tells if the disk is in the computer. A disk image is not.
 fn is_internal(path: &Path) -> bool {
+    // SAFETY: the key is a constant of CoreFoundation, and its value is a CFBoolean.
+    unsafe { is_true(path, true, kCFURLVolumeIsInternalKey) }
+}
+
+/// iCloud can also contain the Desktop folder and the Documents folder, which stay in the home directory.
+pub(crate) fn is_in_icloud(path: &Path) -> bool {
+    // SAFETY: the key is a constant of CoreFoundation, and its value is a CFBoolean.
+    unsafe { is_true(path, false, kCFURLIsUbiquitousItemKey) }
+}
+
+/// Asks macOS for a property of a path.
+///
+/// # Safety
+/// The value of `key` must be a CFBoolean.
+unsafe fn is_true(path: &Path, is_directory: bool, key: *const c_void) -> bool {
     let path = path.as_os_str().as_bytes();
     // SAFETY: the path is valid during the call. The code releases the two objects that it gets, and uses no null
-    // object. The value of this key is a CFBoolean.
+    // object.
     unsafe {
-        let url = CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), path.len() as isize, 1);
+        let url =
+            CFURLCreateFromFileSystemRepresentation(null(), path.as_ptr(), path.len() as isize, is_directory.into());
         if url.is_null() {
             return false;
         }
         let mut value = null();
-        let found = CFURLCopyResourcePropertyForKey(url, kCFURLVolumeIsInternalKey, &mut value, null_mut()) != 0;
-        let internal = found && !value.is_null() && CFBooleanGetValue(value) != 0;
+        let found = CFURLCopyResourcePropertyForKey(url, key, &mut value, null_mut()) != 0;
+        let answer = found && !value.is_null() && CFBooleanGetValue(value) != 0;
         if !value.is_null() {
             CFRelease(value);
         }
         CFRelease(url);
-        internal
+        answer
     }
 }
 

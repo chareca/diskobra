@@ -73,46 +73,93 @@ fi
 /// The script compares the item with the scan: `$kind`, `$inode` and `$modified`.
 /// It protects the system, the home directories, the keys, the volumes and all directories that contain them.
 const REMOVE: &str = r#"
-secret() {
-    case $1 in
-        (.ssh|.ssh/*|.gnupg|.gnupg/*|Library|Library/Keychains|Library/Keychains/*) echo protected ;;
-    esac
+# Succeeds if `$2` is the directory `$1` or a directory above it. `-ef` compares the device and the inode, so links, the
+# case of the letters and special characters in a path have no effect.
+above() {
+    at=$1
+    while [ -n "$at" ]; do
+        [ "$at" -ef "$2" ] && return 0
+        at=${at%/*}
+    done
+    return 1
 }
-# The places to protect, one in each line: a kind and a path. The paths can go through links, for example
-# `/home -> /data/home`, so the list also has the physical paths. `cd -P` puts the physical path into `PWD`.
-# tree: all its content. home: its keys. parent: the homes in it, also the homes that are not in /etc/passwd.
-places() {
-    { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; } | while IFS= read -r home; do
-        home=${home%/}
-        case $home in (/*) ;; (*) continue ;; esac
-        printf 'home%s\n' "$home"
-        if cd -P -- "$home"; then
-            printf 'home%s\n' "$PWD"
-            for tree in .ssh .gnupg Library/Keychains; do
-                cd -P -- "$home/$tree" && printf 'tree%s\n' "$PWD"
-            done
-        else
-            # The user cannot open this home.
-            [ -L "$home" ] && link=$(readlink -f "$home") && printf 'home%s\n' "$link"
-            cd -P -- "${home%/*}/" && printf 'home%s\n' "${PWD%/}/${home##*/}"
-        fi
+holds() {
+    # A link contains nothing, but a path can go through it.
+    if [ -L "$path" ]; then
+        case $1/ in ("$path"/*) echo protected ;; esac
+    elif above "$1" "$path"; then
+        echo protected
+    fi
+}
+# Protects a directory and each directory above it, also above the target of a link. `cd -P` puts the real path into `PWD`.
+keep() {
+    holds "$1"
+    cd -P -- "${1%/*}/" && holds "${PWD%/}/${1##*/}"
+    if cd -P -- "$1"; then
+        holds "$PWD"
+    elif [ -L "$1" ]; then
+        # The user cannot open the target of this link.
+        link=$(readlink -f "$1") && holds "$link"
+    fi
+}
+# Protects also the content.
+tree() {
+    [ -e "$1" ] || return 0
+    keep "$1"
+    if above "$real" "$1"; then echo protected; fi
+}
+home() {
+    keep "$1"
+    for keys in .ssh .gnupg Library/Keychains; do tree "$1/$keys"; done
+}
+guard() {
+    { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; } | while IFS= read -r line; do
+        line=${line%/}
+        case $line in (/*) home "$line" ;; esac
     done
-    for parent in /home /Users /usr/home /var /var/lib /var/services/homes /share/homes; do
-        cd -P -- "$parent" && printf 'parent%s\n' "$PWD"
+    # Some homes are not in /etc/passwd. Only the home that contains the item is important. Do not list these
+    # directories: on macOS, the list of `/home` can need minutes.
+    for line in /home /Users /usr/home /var/services/homes /share/homes; do
+        [ -d "$line" ] || continue
+        keep "$line"
+        near=$path
+        while [ -n "$near" ]; do
+            if [ "${near%/*}/" -ef "$line" ]; then home "$near"; fi
+            near=${near%/*}
+        done
     done
-    for tree in /bin /boot /etc /lib /lib64 /sbin /var/db /var/lib/dpkg /Library/Keychains; do
-        cd -P -- "$tree" && printf 'tree%s\n' "$PWD"
+    for line in /var /var/lib; do
+        keep "$line"
+        if [ "$real" -ef "$line" ]; then echo protected; fi
     done
+    for line in /bin /boot /etc /lib /lib64 /sbin /var/db /var/lib/dpkg /Library/Keychains; do tree "$line"; done
     # The rules for `/usr` permit a part of it. If it is a link, they do not match.
-    [ -L /usr ] && cd -P /usr && printf 'tree%s\n' "$PWD"
+    if [ -L /usr ]; then tree /usr; fi
+}
+# Says `volume` if the item is a mount point or contains one.
+volume() {
+    if [ "$(uname -s)" = Linux ]; then
+        [ -r /proc/self/mounts ] || echo unknown
+        # A bind mount can have the device of its parent, so only this list shows it. The kernel writes some characters as
+        # three octal digits. `printf` needs a zero before them.
+        sed 's/^[^ ]* //; s/ .*//; s/\\\([0-7][0-7][0-7]\)/\\0\1/g' /proc/self/mounts | while IFS= read -r line; do
+            case $line in (*\\*) line=$(printf '%b.' "$line"); line=${line%.} ;; esac
+            case $line in ("$path"|"$path"/*) echo volume ;; esac
+        done
+        devices=$([ -L "./$name" ] || [ ! -d "./$name" ] || stat $option %d "./$name")
+    else
+        devices=$(find "./$name" -xdev -type d -exec stat $option %d {} + | sort -u)
+    fi
+    here=$(stat $option %d .)
+    for device in $devices; do
+        [ "$device" = "$here" ] || echo volume
+    done
 }
 changed() {
-    if stat -c %f / >/dev/null 2>&1; then
-        now=$(stat -c '%f %i %Y' "./$name")
-        # FAT, exFAT and FUSE on Linux can give a new inode to the same item.
+    now=$(stat $option "$fields" "./$name")
+    # FAT, exFAT and FUSE on Linux can give a new inode to the same item.
+    if [ $option = -c ]; then
         case $(stat -f -c %t .) in (4d44|2011bab0|65735546) kind=$kind-time ;; esac
-    else
-        now=$(stat -f '%Xp %i %m' "./$name")
     fi
     set -- $now
     case $kind,$1 in
@@ -126,8 +173,8 @@ changed() {
     esac
 }
 check() {
-    cd -P -- "$root" && top=$(pwd -P) || { echo missing; return; }
-    cd -P -- "./$parent" && real=$(pwd -P) || { echo missing; return; }
+    cd -P -- "$root" && top=$PWD || { echo missing; return; }
+    cd -P -- "./$parent" && real=$PWD || { echo missing; return; }
     top=${top#/System/Volumes/Data}
     below=${real#/System/Volumes/Data}
     [ "${below%/}" = "${top%/}${parent:+/$parent}" ] || { echo changed; return; }
@@ -148,42 +195,22 @@ check() {
         (/*/*) ;;
         (*) echo protected; return ;;
     esac
-    mounts=$(
-        if [ -r /proc/self/mounts ]; then
-            sed 's/^[^ ]* //; s/ .*//; s/\\040/ /g; s/\\134/\\/g' /proc/self/mounts
-        else
-            mount | sed 's/^.* on \//\//; s/ ([^()]*)$//'
-        fi
-    )
-    # The lists and `$short` have the same form, without the prefixes of macOS.
-    plain='s/^\([a-z]*\)\/System\/Volumes\/Data\//\1\//; s/^\([a-z]*\)\/private\//\1\//'
-    nl='
-'
-    case $nl$mounts$nl in (*"$nl/$nl"*) ;; (*) echo unknown; return ;; esac
+    # The shell must know `-ef`.
+    [ / -ef /. ] || { echo unknown; return; }
+    option=-f fields='%Xp %i %m'
+    if stat -c %f / >/dev/null 2>&1; then option=-c fields='%f %i %Y'; fi
+    found=$(volume 2>/dev/null | head -n 1)
+    [ -z "$found" ] || { echo "$found"; return; }
+    # A home on a dead network disk can stop `guard`. `head` ends after the first line, and does not wait for the jobs.
+    # `exec` closes the error pipe of SSH in the jobs. If not, the connection stays open until their end.
     found=$(
-        printf '%s\n' "$mounts" | sed "$plain" | while IFS= read -r used; do
-            case $used in ("$short"|"$short"/*) echo volume; break ;; esac
-        done
-        # A home on a dead network disk can stop `places`. The loop ends after the first end line, and does not wait.
-        # `exec` closes the error pipe of SSH in the jobs. If not, the connection stays open until their end.
         (
             exec 2>/dev/null
-            { places | sed "$plain"; echo end; } &
+            { guard; echo end; } &
             { sleep 15; echo late; } &
-        ) | while IFS= read -r line; do
-            case $line in (end) break ;; (late) echo late; break ;; esac
-            used=/${line#*/}
-            case $used in ("$short"|"$short"/*) echo protected; break ;; esac
-            case $short in ("$used"/*) below=${short#"$used"/} ;; (*) continue ;; esac
-            case $line,$below in
-                (tree*) echo protected ;;
-                (home*) secret "$below" ;;
-                (parent*,*/*) secret "${below#*/}" ;;
-                (parent*) echo protected ;;
-            esac
-        done
+        ) | head -n 1
     )
-    [ -z "$found" ] || { printf '%s\n' "${found%%"$nl"*}"; return; }
+    [ "$found" = end ] || { echo "${found:-unknown}"; return; }
     if changed; then echo changed; return; fi
     # GNU, then BSD and macOS, then BusyBox.
     for one in --one-file-system -x ''; do
@@ -202,9 +229,9 @@ check() {
 unlock() {
     [ -d "./$name" ] && [ ! -L "./$name" ] || return
     find "./$name" -xdev -type d ! -perm -200 -exec sh -c '
-        top=$(pwd -P)
+        cd -P . && top=$PWD
         for dir do
-            (cd -P -- "$dir" && [ "$(pwd -P)" = "${top%/}/${dir#./}" ] && chmod u+w .)
+            (cd -P -- "$dir" && [ "$PWD" = "${top%/}/${dir#./}" ] && chmod u+w .)
         done
     ' sh {} + 2>/dev/null
 }
@@ -650,7 +677,7 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
         b"protected" => Err(refused(PROTECTED)),
         b"changed" => Err(refused(CHANGED)),
         b"volume" => Err(refused(VOLUME)),
-        b"unknown" => Err(refused("The host did not give a list of its volumes.")),
+        b"unknown" => Err(refused("The host does not have the functions to examine this item.")),
         b"late" => Err(refused("The host could not examine its home directories. A network disk can be the cause.")),
         b"missing" => Err(io::Error::new(io::ErrorKind::NotFound, "The host could not find this item.")),
         _ if stderr.contains("ermission denied") => {
@@ -868,6 +895,8 @@ mod tests {
                 .to_string()
                 .contains("permission")
         );
+        let letters = t.file("data/ñÁ dir/ñÁ", "x");
+        remove_with(command(), &t.0, &item(&letters)).unwrap();
         // Go makes directories that the owner cannot write. A link in them must not change the mode of its target.
         let outside = t.0.join("outside");
         fs::create_dir(&outside).unwrap();
@@ -1001,20 +1030,28 @@ mod tests {
         assert!(fs::read_to_string(&record).unwrap().contains("-- ./a"));
     }
 
-    /// On a Mac, `mount` does not show the prefix of the data volume.
+    /// A false `stat`: each directory with a name that starts with `mnt` is on a different device.
+    const OTHER_DEVICE: &str = r#"#!/bin/sh
+        [ "$1 $2" = "-f %d" ] || exec /usr/bin/stat "$@"
+        shift 2
+        for file do
+            case $file in (*/mnt*) echo 99 ;; (*) /usr/bin/stat -f %d "$file" ;; esac
+        done
+    "#;
+
+    /// On a Mac, some paths have the prefix of the data volume.
     #[test]
     fn protects_volumes_and_homes_below_the_data_volume() {
         let t = Temp::new("data");
         let record = t.0.join("record");
-        let programs = [
-            ("rm", format!("#!/bin/sh\necho \"$@\" >> '{}'\n", record.display())),
-            ("mount", format!("#!/bin/sh\necho 'a on / (apfs)'\necho 'b on {}/dir/mnt (apfs)'\n", t.0.display())),
-        ];
+        let programs =
+            [("rm", format!("#!/bin/sh\necho \"$@\" >> '{}'\n", record.display())), ("stat", OTHER_DEVICE.into())];
         for (name, text) in programs {
             let path = t.file(&format!("bin/{name}"), &text);
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         t.file("dir/mnt/x", "x");
+        t.file("dir\ttab/mnt\ttab\\ /x", "x");
         t.file("free", "x");
         t.file("home/.ssh/config", "x");
         t.file("home/a", "x");
@@ -1026,6 +1063,11 @@ mod tests {
         };
         assert_eq!(remove("dir").to_string(), VOLUME);
         assert_eq!(remove("dir/mnt").to_string(), VOLUME);
+        assert_eq!(remove("dir\ttab").to_string(), VOLUME);
+        assert_eq!(remove("dir\ttab/mnt\ttab\\ ").to_string(), VOLUME);
+        // The file system can ignore the case. Then the text of the path is different, but the directory is the same.
+        assert_eq!(remove("HOME").to_string(), PROTECTED);
+        assert_eq!(remove("home/.SSH").to_string(), PROTECTED);
         for path in ["home", "home/.ssh", "home/.ssh/config"] {
             assert_eq!(remove(path).to_string(), PROTECTED, "{path}");
         }
@@ -1159,6 +1201,7 @@ mod tests {
             let name = format!("diskobra-test-{}-{number}", std::process::id());
             let mut start = Command::new("docker");
             start.args(["run", "-d", "--rm", "--pull", "never", "--network", "none", "--tmpfs", "/data/my disk 7"]);
+            start.args(["--tmpfs", "/data/tab\tdisk", "--tmpfs", "/data/up\t/back\\slash\\040 \u{c1}\t7"]);
             start.args(["--name", &name, "--entrypoint", "sleep", image, "600"]);
             let _container = Container(name.clone());
             assert!(start.output().unwrap().status.success(), "{image}");
@@ -1202,6 +1245,9 @@ mod tests {
                 "/mnt/usb",
                 "/data",
                 "/data/my disk 7",
+                "/data/tab\tdisk",
+                "/data/up\t",
+                "/data/up\t/back\\slash\\040 \u{c1}\t7",
                 "/srv/up",
                 "/boot",
                 "/proc/1",
@@ -1225,9 +1271,10 @@ mod tests {
             assert_eq!(lines, [b"ok"]);
 
             // `/home` and `/var` can be links to a different disk. `eve` is not in /etc/passwd.
-            let setup = b"mkdir -p /data/home/bob/.ssh /data/home/bob/a /data/home/eve/.ssh /data/people/ann/.ssh
+            let setup = b"mkdir -p /data/home/bob/.ssh /data/home/bob/a /data/home/eve/.ssh /data/people/ann/.ssh /data/people/\xc3\x81na/.ssh
                 [ -d /var/lib/postgresql ] || { mv /var /data/var; ln -s /data/var /var; }; rm -r /home; ln -s /data/home /home; ln -s /data/people /people
-                echo bob:x:8:8::/home/bob:/bin/sh >> /etc/passwd; echo ann:x:7:7::/people/ann:/bin/sh >> /etc/passwd";
+                echo bob:x:8:8::/home/bob:/bin/sh >> /etc/passwd; echo ann:x:7:7::/people/ann:/bin/sh >> /etc/passwd
+                echo ana:x:6:6::/people/\xc3\x81na:/bin/sh >> /etc/passwd";
             run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
             let tree = scan_with(shell(), root, &Progress::default()).unwrap();
             let remove = |path: &str| remove_with(shell(), root, &tree.item(tree.find(Path::new(path)).unwrap()));
@@ -1239,6 +1286,8 @@ mod tests {
                 "/data/home/eve/.ssh",
                 "/data/people",
                 "/data/people/ann",
+                "/data/people/\u{c1}na",
+                "/data/people/\u{c1}na/.ssh",
                 "/data/people/ann/.ssh",
                 "/data/var",
                 "/data/var/lib",

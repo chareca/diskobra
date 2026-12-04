@@ -220,7 +220,7 @@ pub fn check(ui: &mut Ui, id: Id, enabled: bool, state: Check, label: &str, rect
     response
 }
 
-/// One line of text that ends with "…" if it is too long. The result is true if it is too long.
+/// One line of text that ends with "…" if it is too long.
 pub fn line(ui: &Ui, text: &str, style: TextStyle, color: Color32, width: f32) -> std::sync::Arc<Galley> {
     let mut job = text::LayoutJob::simple_singleline(text.into(), style.resolve(ui.style()), color);
     job.wrap = text::TextWrapping::truncate_at_width(width.max(10.0));

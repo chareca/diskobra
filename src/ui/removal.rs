@@ -103,6 +103,8 @@ pub fn status_text(items: &[Item]) -> String {
         .replace("{errors}", &text::count(errors as u64))
 }
 
+pub const SYNCED: &str = "It is in the cloud. The removal also deletes it on your other devices.";
+
 impl State {
     pub fn check(
         ctx: &Context,
@@ -120,14 +122,15 @@ impl State {
         Self::Check(Task::start(ctx, move |_| {
             items
                 .into_iter()
-                .map(|(node, found, bytes, copies, risks)| Item {
-                    node,
-                    kind: removal(&source, &found.path),
-                    found,
-                    bytes,
-                    copies,
-                    risks,
-                    status: AtomicU8::new(WAITING),
+                .map(|(node, found, bytes, copies, mut risks)| {
+                    let synced = text::safe(t(SYNCED));
+                    // This can read the disk.
+                    let is_local = matches!(source, Source::Local(_));
+                    if is_local && !risks.contains(&synced) && engine::is_synced(&found.path) {
+                        risks.push(synced);
+                    }
+                    let kind = removal(&source, &found.path);
+                    Item { node, kind, found, bytes, copies, risks, status: AtomicU8::new(WAITING) }
                 })
                 .collect()
         }))

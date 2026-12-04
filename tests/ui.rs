@@ -932,6 +932,10 @@ fn does_not_show_technical_errors() {
     engine.scan = |_, _| Err(std::io::Error::from_raw_os_error(20));
     let mut h = harness(engine.clone(), vec2(1180.0, 760.0), Theme::Dark, Some("/notes.txt"));
     wait(&mut h, "Could not scan notes.txt: Select a folder, not a file.");
+    // EDEADLK: the scan does not download a folder.
+    engine.scan = |_, _| Err(std::io::Error::from_raw_os_error(11));
+    let mut h = harness(engine.clone(), vec2(1180.0, 760.0), Theme::Dark, Some("/cloud"));
+    wait(&mut h, "only in the cloud. Open it in Finder first.");
     engine.scan = |_, _| Err(std::io::Error::from_raw_os_error(5));
     let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some("/broken"));
     wait(&mut h, "Could not scan broken: ");

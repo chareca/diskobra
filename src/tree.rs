@@ -219,9 +219,13 @@ impl Tree {
                 pending.extend(self.children(n).filter(|&c| !self.is_removed(c)));
             }
         }
+        // The deepest directories are first, because the mark of a parent comes from its children.
+        let mut changed: Vec<_> = changed.into_iter().collect();
+        changed.sort_unstable_by(|a, b| b.cmp(a));
         let mut children = Vec::new();
         for id in changed {
             self.sort_children(id, &mut children);
+            self.nodes[id as usize].cloud = children.iter().any(|&c| self.is_in_cloud(c));
         }
     }
 }
@@ -265,6 +269,8 @@ mod tests {
         t.set_cloud(document);
         t.finish();
         assert!(t.is_in_cloud(document) && t.is_in_cloud(drive) && !t.is_in_cloud(local));
+        t.remove(&[document]);
+        assert!(!t.is_in_cloud(drive) && !t.is_in_cloud(Tree::ROOT));
     }
 
     #[test]

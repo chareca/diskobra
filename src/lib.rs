@@ -37,7 +37,15 @@ pub struct Progress {
 }
 
 /// True if a cloud service keeps this file the same on all the devices of the user. A removal also removes it there.
+/// This function reads the disk, but not the content of the file. Do not call it on the interface thread.
 pub fn is_synced(path: &Path) -> bool {
+    // A folder in the path can be a link to the folder of a cloud service.
+    let real = path.parent().and_then(|p| p.canonicalize().ok()).zip(path.file_name()).map(|(p, name)| p.join(name));
+    let path = real.as_deref().unwrap_or(path);
+    is_cloud_folder(path) || volumes::is_in_icloud(path)
+}
+
+fn is_cloud_folder(path: &Path) -> bool {
     let parts: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
     parts.windows(2).any(|p| p[0] == "Library" && (p[1] == "Mobile Documents" || p[1] == "CloudStorage"))
 }
@@ -94,5 +102,30 @@ mod tests {
         assert!(is_synced("/Users/a/Library/Mobile Documents/com~apple~CloudDocs/b"));
         assert!(is_synced("/Users/a/Library/CloudStorage/Dropbox/b"));
         assert!(!is_synced("/Users/a/Documents/Mobile Documents"));
+    }
+
+    #[test]
+    fn finds_a_cloud_folder_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("diskobra-synced-{}", std::process::id()));
+        let cloud = dir.join("Library/CloudStorage/Dropbox");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::write(cloud.join("file"), "x").unwrap();
+        std::fs::write(dir.join("local"), "x").unwrap();
+        std::os::unix::fs::symlink(&cloud, dir.join("Dropbox")).unwrap();
+        let found = ["Dropbox/file", "Dropbox", "local", "missing"].map(|name| super::is_synced(&dir.join(name)));
+        // The removal of the link does not remove a file of the cloud.
+        assert_eq!(found, [true, false, false, false]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// This file can be in iCloud, if the project is in the Desktop folder or the Documents folder.
+    #[test]
+    #[ignore = "prints the answer of macOS and the time for each item"]
+    fn asks_macos_about_icloud() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let start = std::time::Instant::now();
+        let synced = (0..1000).filter(|_| super::is_synced(&file)).count();
+        println!("in iCloud: {}, {:?} for each item", synced == 1000, start.elapsed() / 1000);
+        assert!(synced == 0 || synced == 1000);
     }
 }

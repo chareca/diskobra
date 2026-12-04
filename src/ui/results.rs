@@ -2,7 +2,7 @@
 
 use super::display::{Canvas, FAST, Look, Motion, Ribbon, Snake, caption};
 use super::icons::{self, Icons};
-use super::removal::{self, Answer, State};
+use super::removal::{self, Answer, SYNCED, State};
 use super::selection::Selection;
 use super::skin::Skin;
 use super::sprites;
@@ -1398,7 +1398,7 @@ impl Results {
         for &node in &nodes {
             let path = self.tree.path(node);
             let contains = || clouds.iter().any(|cloud| cloud.starts_with(&path) && self.tree.find(cloud).is_some());
-            if self.is_local() && (self.tree.is_in_cloud(node) || engine::is_synced(&path) || contains()) {
+            if self.is_local() && (self.tree.is_in_cloud(node) || contains()) {
                 risks.entry(node).or_default().insert(t(SYNCED));
             }
         }
@@ -1533,7 +1533,6 @@ fn check_id(row: Row) -> Id {
     })
 }
 
-const SYNCED: &str = "It is in the cloud. The removal also deletes it on your other devices.";
 const DOUBTFUL: &str = "Open and examine each item before you select it. Diskobra cannot know if you need it.";
 
 fn risk_text(reason: &str) -> String {
