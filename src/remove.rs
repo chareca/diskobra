@@ -205,6 +205,27 @@ fn is_dir(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFDIR
 }
 
+/// The identity of the volume of an open directory. It stays the same after a new mount. A device number does not: a
+/// different disk can get it.
+pub(crate) fn volume_id(dir: &impl AsRawFd) -> io::Result<String> {
+    let mut id = [0_u8; 20];
+    // SAFETY: the two structures are plain data, and the pointers are valid during the calls. The kernel writes a maximum
+    // of `id.len()` bytes: a length of 4 bytes, then the UUID.
+    unsafe {
+        let mut wanted: libc::attrlist = mem::zeroed();
+        wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        wanted.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID;
+        let (list, buffer) = ((&raw mut wanted).cast(), id.as_mut_ptr().cast());
+        if libc::fgetattrlist(dir.as_raw_fd(), list, buffer, id.len(), 0) == 0 && id[4..] != [0; 16] {
+            return Ok(id[4..].iter().map(|byte| format!("{byte:02x}")).collect());
+        }
+        // A network share can have no UUID. Its address is sufficient.
+        let mut info: libc::statfs = mem::zeroed();
+        check(libc::fstatfs(dir.as_raw_fd(), &mut info))?;
+        Ok(path_of(&info.f_mntfromname).to_string_lossy().into_owned())
+    }
+}
+
 /// An item of the scan in its open parent directory. A new link in the path has no effect on an open directory.
 struct Found {
     parent: OwnedFd,
@@ -223,6 +244,10 @@ impl Found {
         let name = CString::new(name.as_bytes())?;
         let find = || {
             let mut parent = open_at(libc::AT_FDCWD, &CString::new(root.as_os_str().as_bytes())?, libc::O_SEARCH)?;
+            // A different disk can be at the same path after the scan.
+            if volume_id(&parent)? != item.volume {
+                return Err(refused(CHANGED));
+            }
             for dir in dirs {
                 parent =
                     open_at(parent.as_raw_fd(), &CString::new(dir.as_bytes())?, libc::O_SEARCH | libc::O_NOFOLLOW)?;
@@ -506,8 +531,9 @@ mod tests {
         }
 
         fn item(&self, path: &Path) -> Item {
+            let volume = volume_id(&fs::File::open(&self.0).unwrap()).unwrap();
             let m = fs::symlink_metadata(path).unwrap();
-            Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir() }
+            Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir(), volume }
         }
 
         fn remove(&self, path: &Path, confirmed: Removal) -> io::Result<()> {
@@ -783,6 +809,40 @@ mod tests {
             std::thread::Builder::new().stack_size(128 << 10).spawn_scoped(s, remove).unwrap();
         });
         assert!(!top.exists());
+    }
+
+    /// Two disks with the same content, one after the other at the same path.
+    #[test]
+    #[ignore = "slow: it makes and mounts disk images"]
+    fn refuses_an_item_of_a_different_disk() {
+        for system in ["APFS", "ExFAT"] {
+            let t = Temp::new(&format!("swap-{system}"));
+            let mount = t.dir("mount");
+            let hdiutil = |args: &[&str], path: &Path| {
+                assert!(Command::new("/usr/bin/hdiutil").args(args).arg(path).status().unwrap().success());
+            };
+            let mut items = Vec::new();
+            for name in ["1.dmg", "2.dmg"] {
+                let image = t.0.join(name);
+                hdiutil(&["create", "-quiet", "-size", "60m", "-fs", system, "-volname", "Diskobra"], &image);
+                hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
+                let _disk = Image(mount.clone());
+                t.file("mount/dir/file");
+                if let Some(old) = items.first() {
+                    assert!(!is_unchanged(&mount, old), "{system}");
+                    let error = remove_with_home(&mount, old, Removal::Permanent, &t.home()).unwrap_err();
+                    assert_eq!(error.to_string(), CHANGED, "{system}");
+                }
+                let tree = crate::scan::scan(&mount, &crate::Progress::default()).unwrap();
+                items.push(tree.item(tree.find(&mount.join("dir")).unwrap()));
+                assert!(is_unchanged(&mount, items.last().unwrap()), "{system}");
+            }
+            // Only the volume is different, so this test needs the identity of the volume.
+            assert_eq!(
+                items[0],
+                Item { volume: items[0].volume.clone(), modified: items[0].modified, ..items[1].clone() }
+            );
+        }
     }
 
     /// The inodes of the scan must be the inodes of the removal on each file system.

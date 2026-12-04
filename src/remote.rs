@@ -51,12 +51,25 @@ const MAX_LINE: u64 = 8192;
 /// The limit for the memory of the tree: approximately 20 million files.
 const MAX_MEMORY: usize = 2 << 30;
 
+/// The identity of the file system: on Linux its ID and the device, on other systems the device and the creation time of
+/// `$root`. The scan sends it, and the removal compares it.
+const VOLUME_ID: &str = r#"
+disk() {
+    if stat -c %d . >/dev/null 2>&1; then
+        echo "$(stat -f -c %i .):$(stat -c %d .)"
+    else
+        stat -f %d:%B "$root/."
+    fi
+}
+"#;
+
 /// GNU and BusyBox have `stat -c`. BSD and macOS have `stat -f`.
 /// The fields: mode, blocks, bytes in a block, modification time, device, inode, links, path.
 const SCAN: &str = r#"
 nl='
 '
 if cd -- "$root"; then
+    echo "disk $(disk)"
     if stat -c %f / >/dev/null 2>&1; then
         find . -xdev -name "*$nl*" -prune -o -exec stat -c '%f %b %B %Y %d %i %h %n' {} +
     else
@@ -116,6 +129,7 @@ examine() {
             esac ;;
         ('') say unknown ;;
     esac
+    [ "$(disk)" = "$volume" ] || say changed
     case $now,$7,$8 in (dir,"$inode",*|file,"$inode","$modified"|time,*,"$modified") ;; (*) say changed ;; esac
 }
 check() {
@@ -256,12 +270,13 @@ fn connection_error(stderr: &str) -> io::Error {
         ),
         ("Could not resolve hostname", "The app could not find this host."),
         ("Connection refused", "The host did not accept the connection. Make sure that SSH is active on the host."),
-        ("timed out", "The host did not answer."),
+        ("connect to host", "The host did not answer."),
     ];
     match known.iter().find(|(sign, _)| stderr.contains(sign)) {
         Some((_, text)) => io::Error::new(io::ErrorKind::NotConnected, *text),
-        None if stderr.is_empty() => io::Error::new(io::ErrorKind::NotConnected, "The host did not start the task."),
-        None => io::Error::new(io::ErrorKind::NotConnected, stderr),
+        // The host can start the task, and the answer is lost. So nobody knows the result.
+        None if stderr.is_empty() => io::Error::new(io::ErrorKind::ConnectionAborted, "The host did not answer."),
+        None => io::Error::new(io::ErrorKind::ConnectionAborted, stderr),
     }
 }
 
@@ -444,7 +459,8 @@ pub fn scan(host: &Host, root: &Path, progress: &Progress) -> io::Result<Tree> {
 fn scan_with(command: Command, root: &Path, progress: &Progress) -> io::Result<Tree> {
     check_path(root)?;
     let mut builder = Builder::new(root);
-    let script = [b"root=", quote(root.as_os_str().as_bytes()).as_slice(), SCAN.as_bytes()].concat();
+    let script =
+        [b"root=", quote(root.as_os_str().as_bytes()).as_slice(), VOLUME_ID.as_bytes(), SCAN.as_bytes()].concat();
     let stderr = run(command, &script, progress, Duration::MAX, |line| builder.add(line, progress))?;
     if builder.device.is_none() {
         return Err(io::Error::other(format!("The host could not list the files. {stderr}")));
@@ -473,6 +489,15 @@ impl Builder {
     fn add(&mut self, line: &[u8], progress: &Progress) -> io::Result<()> {
         if line == b"closed" {
             return Err(io::Error::other("The app could not open this directory on the host."));
+        }
+        if let Some(disk) = line.strip_prefix(b"disk ") {
+            // If a command failed, a part is empty. Then a removal refuses all items.
+            let is_part =
+                |part: &[u8]| !part.is_empty() && part.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+            if disk.len() <= 64 && disk.split(|&b| b == b':').all(is_part) {
+                self.tree.volume = String::from_utf8_lossy(disk).into_owned();
+            }
+            return Ok(());
         }
         if self.push(line, progress)?.is_none() {
             progress.denied.fetch_add(1, Relaxed);
@@ -569,15 +594,20 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
     let (Some(parent), Some(name)) = (below.parent(), below.file_name()) else {
         return Err(refused(PROTECTED));
     };
+    if item.volume.is_empty() {
+        return Err(refused(CHANGED));
+    }
     // The components are without `.` and double slashes, so the script can compare the text.
     let parent: PathBuf = parent.components().collect();
     let mut script = Vec::new();
-    for (key, value) in [("root", root.as_os_str()), ("parent", parent.as_os_str()), ("name", name)] {
+    let volume = OsStr::new(&item.volume);
+    for (key, value) in [("root", root.as_os_str()), ("parent", parent.as_os_str()), ("name", name), ("volume", volume)]
+    {
         script.extend([key.as_bytes(), b"=", &quote(value.as_bytes()), b"\n"].concat());
     }
     let kind = if item.is_dir { "dir" } else { "file" };
     script.extend(format!("kind={kind}\ninode={}\nmodified={}\n", item.inode, item.modified).into_bytes());
-    script.extend(REMOVE.as_bytes());
+    script.extend([VOLUME_ID.as_bytes(), REMOVE.as_bytes()].concat());
     let mut answer = Vec::new();
     let stderr = run(command, &script, &Progress::default(), Duration::MAX, |line| {
         // The script writes one line. A host that writes more does not run the script.
@@ -610,6 +640,7 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::os::macos::fs::MetadataExt as _;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::{env, fs};
 
@@ -642,6 +673,20 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::set_permissions(self.0.join("data/closed"), fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_a_connection_that_never_existed_is_a_certain_failure() {
+        for text in [
+            "ssh: connect to host pi port 22: Operation timed out",
+            "ssh: connect to host pi port 22: Connection refused",
+            "pi@pi: Permission denied (publickey).",
+        ] {
+            assert_eq!(connection_error(text).kind(), io::ErrorKind::NotConnected, "{text}");
+        }
+        for text in ["", "Timeout, server pi not responding.", "client_loop: send disconnect: Broken pipe"] {
+            assert_eq!(connection_error(text).kind(), io::ErrorKind::ConnectionAborted, "{text}");
         }
     }
 
@@ -802,7 +847,20 @@ mod tests {
     /// The item that a scan finds now.
     fn item(path: &Path) -> Item {
         let m = fs::symlink_metadata(path).unwrap();
-        Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir() }
+        Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir(), volume: String::new() }
+    }
+
+    /// Removes an item. If it does not come from a scan, its volume is the volume of the root now.
+    fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
+        let mut item = item.clone();
+        if item.volume.is_empty() {
+            item.volume = volume_of(root);
+        }
+        super::remove_with(command, root, &item)
+    }
+
+    fn volume_of(root: &Path) -> String {
+        fs::metadata(root).map(|m| format!("{}:{}", m.dev(), m.st_birthtime())).unwrap_or_default()
     }
 
     /// Scans and removes files with difficult names. `command` runs `sh -s`.
@@ -829,7 +887,7 @@ mod tests {
             if name == "-rf" {
                 // Through the firmlink of macOS.
                 let data = Path::new("/System/Volumes/Data").join(t.0.strip_prefix("/").unwrap());
-                let found = Item { path: data.join("data/dir/-rf"), ..tree.item(node) };
+                let found = Item { path: data.join("data/dir/-rf"), volume: String::new(), ..tree.item(node) };
                 remove_with(command(), &data, &found).unwrap();
                 continue;
             }
@@ -906,13 +964,34 @@ mod tests {
         assert!(remove(&host, &t.0, &file, Removal::Trash).is_err());
     }
 
+    /// A different disk can be at the same path after the scan.
+    #[test]
+    fn refuses_an_item_of_a_different_disk() {
+        let t = Temp::new("disk");
+        t.file("dir/x", "x");
+        let tree = scan_with(t.shell(), &t.0, &Progress::default()).unwrap();
+        let dir = tree.item(tree.find(&t.0.join("dir")).unwrap());
+        let stat = t.file("bin/stat", "#!/bin/sh\n[ \"$2\" = %d:%B ] && echo 7:7 || exec /usr/bin/stat \"$@\"\n");
+        fs::set_permissions(&stat, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = t.shell();
+        command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
+        assert_eq!(super::remove_with(command, &t.0, &dir).unwrap_err().to_string(), CHANGED);
+        // Without an identity, the app does not know the disk.
+        let unknown = Item { volume: String::new(), ..dir.clone() };
+        assert_eq!(super::remove_with(t.shell(), &t.0, &unknown).unwrap_err().to_string(), CHANGED);
+        assert!(dir.path.exists());
+        super::remove_with(t.shell(), &t.0, &dir).unwrap();
+        assert!(!dir.path.exists());
+    }
+
     /// A local shell is in the place of `ssh`, because `ssh` reads the configuration of the user.
     #[test]
     fn records_the_start_and_the_result() {
         let logs = crate::log::test_dir();
         let t = Temp::new("records");
         let host = Host::parse("test.invalid").unwrap();
-        let file = item(&t.file("recorded", "x"));
+        let volume = volume_of(&t.0);
+        let file = Item { volume: volume.clone(), ..item(&t.file("recorded", "x")) };
         let remove = || remove_and_record(t.shell(), &host, &t.0, &file, Removal::Permanent);
         remove().unwrap();
         remove().unwrap_err();
@@ -920,7 +999,7 @@ mod tests {
         t.file("part/closed/x", "x");
         t.file("part/open", "x");
         fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o000)).unwrap();
-        let part = item(&t.0.join("part"));
+        let part = Item { volume, ..item(&t.0.join("part")) };
         let refused = remove_and_record(t.shell(), &host, &t.0, &part, Removal::Permanent).unwrap_err();
         fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(refused.to_string().contains("could not examine") && t.0.join("part/open").exists());
@@ -956,7 +1035,7 @@ mod tests {
         let remove = |path: &Path| {
             let mut command = t.shell();
             command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
-            let missing = Item { path: path.into(), inode: 1, modified: 1, is_dir: false };
+            let missing = Item { path: path.into(), inode: 1, modified: 1, is_dir: false, volume: String::new() };
             let found = if path.exists() { item(path) } else { missing };
             remove_with(command, path.parent().unwrap_or(path), &found)
         };

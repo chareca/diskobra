@@ -28,6 +28,8 @@ pub struct Item {
     /// Unix time in seconds.
     pub modified: i64,
     pub is_dir: bool,
+    /// The volume of the scan root.
+    pub volume: String,
 }
 
 struct Node {
@@ -50,6 +52,8 @@ struct Node {
 pub struct Tree {
     nodes: Vec<Node>,
     names: Vec<u8>,
+    /// The identity of the scanned volume. The scanner sets it. If it is empty, a removal refuses all items.
+    pub(crate) volume: String,
     /// The files with more than one name (hard links), by inode. Only one of the names has the size.
     links: HashMap<u64, Vec<NodeId>>,
 }
@@ -58,7 +62,7 @@ impl Tree {
     pub const ROOT: NodeId = 0;
 
     pub fn new(root: &Path) -> Self {
-        let mut tree = Self { nodes: Vec::new(), names: Vec::new(), links: HashMap::new() };
+        let mut tree = Self { nodes: Vec::new(), names: Vec::new(), volume: String::new(), links: HashMap::new() };
         tree.add(NONE, &Entry { name: root.as_os_str(), size: 0, modified: 0, inode: 0, is_dir: true });
         tree
     }
@@ -225,7 +229,13 @@ impl Tree {
 
     pub fn item(&self, id: NodeId) -> Item {
         let n = self.node(id);
-        Item { path: self.path(id), inode: n.inode, modified: n.modified, is_dir: n.is_dir }
+        Item {
+            path: self.path(id),
+            inode: n.inode,
+            modified: n.modified,
+            is_dir: n.is_dir,
+            volume: self.volume.clone(),
+        }
     }
 
     /// Removes nodes and their content from the tree, not from the disk.

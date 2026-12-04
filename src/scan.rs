@@ -3,6 +3,7 @@
 //! The threads share one stack of directories. Each thread opens a directory relative to its parent, and reads the
 //! names and the metadata of many entries with one `getattrlistbulk` call.
 
+use crate::remove::volume_id;
 use crate::tree::Entry;
 use crate::{NodeId, Progress, Tree, volumes};
 use std::ffi::{CStr, CString, OsStr, c_int};
@@ -163,6 +164,10 @@ impl<'a> Scan<'a> {
 
     fn read(&self, job: &Job, name: &CStr, buffer: &mut [u8]) -> io::Result<()> {
         let dir = Arc::new(open(job.parent.as_deref(), name)?);
+        if job.parent.is_none() {
+            let volume = volume_id(&*dir)?;
+            self.state.lock().unwrap().tree.volume = volume;
+        }
         while !self.progress.cancel.load(Relaxed) {
             let count = read_entries(&dir, buffer)?;
             if count == 0 {
