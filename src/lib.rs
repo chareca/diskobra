@@ -118,14 +118,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// This file can be in iCloud, if the project is in the Desktop folder or the Documents folder.
+    /// Set `DISKOBRA_ICLOUD_FILE` to the path of a file in iCloud to examine the positive answer of macOS.
     #[test]
-    #[ignore = "prints the answer of macOS and the time for each item"]
     fn asks_macos_about_icloud() {
-        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let start = std::time::Instant::now();
-        let synced = (0..1000).filter(|_| super::is_synced(&file)).count();
-        println!("in iCloud: {}, {:?} for each item", synced == 1000, start.elapsed() / 1000);
-        assert!(synced == 0 || synced == 1000);
+        let local = std::env::temp_dir().join(format!("diskobra-icloud-{}", std::process::id()));
+        std::fs::write(&local, "x").unwrap();
+        let is_local = !super::volumes::is_in_icloud(&local);
+        std::fs::remove_file(&local).unwrap();
+        assert!(is_local);
+        if let Some(file) = std::env::var_os("DISKOBRA_ICLOUD_FILE") {
+            assert!(super::volumes::is_in_icloud(file.as_ref()), "{file:?}");
+        }
     }
 }
