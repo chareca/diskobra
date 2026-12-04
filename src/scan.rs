@@ -5,7 +5,6 @@
 
 use crate::tree::Entry;
 use crate::{NodeId, Progress, Tree, volumes};
-use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr, c_int};
 use std::io;
 use std::mem::zeroed;
@@ -47,8 +46,6 @@ struct State {
     jobs: Vec<Job>,
     /// The number of threads that read a directory.
     busy: usize,
-    /// The file IDs of the hard-linked files that the scan counted.
-    links: HashSet<u64>,
     root_error: Option<io::Error>,
 }
 
@@ -124,7 +121,6 @@ impl<'a> Scan<'a> {
             tree: Tree::new(root),
             jobs: vec![Job { parent: None, node: Tree::ROOT, mounts }],
             busy: 0,
-            links: HashSet::new(),
             root_error: None,
         };
         Self { state: Mutex::new(state), wake: Condvar::new(), progress }
@@ -199,8 +195,7 @@ impl<'a> Scan<'a> {
             // `mounts` is almost always empty.
             let mounts: Vec<_> = job.mounts.iter().filter_map(|m| m.strip_prefix(name).ok()).collect();
             let is_mount = mounts.iter().any(|m| m.as_os_str().is_empty());
-            let counted = meta.links < 2 || meta.is_dir || state.links.insert(meta.id);
-            let size = if counted { meta.size } else { 0 };
+            let size = meta.size;
             let node = state
                 .tree
                 .push(job.node, &Entry { name, size, modified: meta.modified, inode: meta.id, is_dir: meta.is_dir });
@@ -208,8 +203,11 @@ impl<'a> Scan<'a> {
                 state.tree.set_cloud(node);
             }
             if !meta.is_dir {
+                if meta.links > 1 {
+                    state.tree.set_link(node);
+                }
                 files += 1;
-                bytes += size;
+                bytes += state.tree.size(node);
             } else if !is_mount && !meta.dataless {
                 let mounts = mounts.into_iter().map(Path::to_owned).collect();
                 state.jobs.push(Job { parent: Some(dir.clone()), node, mounts });
@@ -369,6 +367,7 @@ fn stat(dir: &OwnedFd, name: &CStr) -> io::Result<Meta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use std::fs::{self, File, Permissions};
     use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink};
     use std::process::Command;

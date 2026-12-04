@@ -120,6 +120,9 @@ pub struct Results {
     // `rebuild` makes these values from the values above.
     blocks: Vec<Block>,
     rows: Vec<Row>,
+    /// The top of each row and the end of the list, for one width. `layout` makes it empty.
+    tops: Vec<f32>,
+    tops_width: f32,
     /// The blocks that the user opened or closed.
     folded: HashSet<(View, String)>,
     ribbon: Ribbon,
@@ -176,6 +179,8 @@ impl Results {
             notice: None,
             blocks: Vec::new(),
             rows: Vec::new(),
+            tops: Vec::new(),
+            tops_width: 0.0,
             folded: HashSet::new(),
             ribbon: Ribbon::default(),
             open: Vec::new(),
@@ -392,6 +397,7 @@ impl Results {
             }
         }
         self.rows = rows;
+        self.tops.clear();
     }
 
     fn add_rows(&self, rows: &mut Vec<Row>, block: usize) {
@@ -885,17 +891,26 @@ impl Results {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let width = ui.available_width() - 8.0;
             let origin = ui.max_rect().min;
-            let mut top = 0.0;
-            for (i, &row) in self.rows.iter().enumerate() {
-                let height = self.row_height(ui, row, width);
-                // More rows than the visible ones, so that the Tab key can go to the next row.
-                if top + height > viewport.top() - 100.0 && top < viewport.bottom() + 100.0 {
-                    let rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, height));
-                    ui.push_id(i, |ui| self.row(ui, rect, row, busy, &mut out));
-                }
-                top += height;
+            if self.tops.is_empty() || self.tops_width != width {
+                let mut top = 0.0;
+                let ends = self.rows.iter().map(|&row| {
+                    top += self.row_height(ui, row, width);
+                    top
+                });
+                self.tops = std::iter::once(0.0).chain(ends).collect();
+                self.tops_width = width;
             }
-            ui.set_height(top);
+            // More rows than the visible ones, so that the Tab key can go to the next row.
+            let first = self.tops[1..].partition_point(|&end| end <= viewport.top() - 100.0);
+            for (i, &row) in self.rows.iter().enumerate().skip(first) {
+                let (top, end) = (self.tops[i], self.tops[i + 1]);
+                if top >= viewport.bottom() + 100.0 {
+                    break;
+                }
+                let rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, end - top));
+                ui.push_id(i, |ui| self.row(ui, rect, row, busy, &mut out));
+            }
+            ui.set_height(self.tops[self.rows.len()]);
         });
         self.focus = out.focus;
         if out.hot != self.hot {

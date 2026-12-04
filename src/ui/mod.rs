@@ -33,7 +33,9 @@ use skin::Skin;
 use start::Start;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering::Relaxed;
+use std::thread::JoinHandle;
 use task::Task;
 use wave::Wave;
 
@@ -97,8 +99,23 @@ impl Target {
             Source::Local(path) => path.to_string_lossy().into_owned(),
             Source::Remote(host, path) => format!("{}:{}", host.as_str(), path.display()),
         };
-        engine::log::event("scan", &place, result, reason);
+        let (result, reason) = (result.to_owned(), reason.to_owned());
+        let mut last = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = last.take();
+        *last = Some(std::thread::spawn(move || {
+            // The sequence of the events stays correct.
+            previous.map(JoinHandle::join);
+            engine::log::event("scan", &place, &result, &reason);
+        }));
     }
+}
+
+/// The thread that writes the last event of a scan. A slow disk does not block the interface.
+static LOG: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Waits until the log has all the events of the scans.
+fn complete_log() {
+    LOG.lock().unwrap_or_else(|e| e.into_inner()).take().map(JoinHandle::join);
 }
 
 /// What a screen asks the app to do.
@@ -292,6 +309,10 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, HOSTS, &self.start.hosts);
         eframe::set_value(storage, APPEARANCE, &self.skin.save());
+    }
+
+    fn on_exit(&mut self) {
+        complete_log();
     }
 
     fn persist_egui_memory(&self) -> bool {

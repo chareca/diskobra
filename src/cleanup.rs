@@ -136,10 +136,8 @@ const DOUBTFUL_CACHES: &[&str] = &[
     "pypoetry",
 ];
 
-const LOCK_FILES: &[&str] = &["bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"];
-const PYTHON_LOCK_FILES: &[&str] = &["pdm.lock", "poetry.lock", "uv.lock"];
-
-/// `home` is the home directory of the user. It is `None` for an SSH host: then only the rules that do not need macOS apply.
+/// `home` is the home directory of the user. It is `None` for an SSH host: then only the rules that do not need macOS apply,
+/// and no group is certain.
 pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
     let root = Path::new(tree.name(Tree::ROOT));
     // All the nodes of the paths below a directory.
@@ -149,6 +147,10 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
 
     let mut groups = Vec::new();
     let mut add = |title: &str, note: &str, certain, nodes| {
+        let (note, certain) = match home {
+            None if certain => ("The scan can miss files on an SSH host, and the removal is permanent.", false),
+            _ => (note, certain),
+        };
         groups.push(Group { title: title.into(), note: note.into(), certain, nodes });
     };
 
@@ -279,26 +281,23 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
         }
         let has = |dir, names: &[&str]| tree.children(dir).any(|c| !tree.is_dir(c) && is_one_of(tree, c, names));
         let parent = tree.parent(id).unwrap_or(Tree::ROOT);
-        let (nodes, certain) = match tree.name(id).to_str() {
-            Some("node_modules") if has(parent, &["package.json"]) => (&mut packages, has(parent, LOCK_FILES)),
-            Some(".venv" | "venv" | "env") if has(id, &["pyvenv.cfg"]) => {
-                (&mut packages, has(parent, PYTHON_LOCK_FILES))
-            }
-            Some("target") if has(id, &["CACHEDIR.TAG"]) => (&mut cargo, true),
-            Some("target") if has(parent, &["Cargo.toml"]) => (&mut cargo, false),
+        let nodes = match tree.name(id).to_str() {
+            Some("node_modules") if has(parent, &["package.json"]) => &mut packages,
+            Some(".venv" | "venv" | "env") if has(id, &["pyvenv.cfg"]) => &mut packages,
+            Some("target") if has(id, &["CACHEDIR.TAG"]) => &mut cargo,
+            Some("target") if has(parent, &["Cargo.toml"]) => &mut doubtful,
             _ => return,
         };
-        // On an SSH host, a service can use these files, and the removal is permanent.
-        if certain && home.is_some() { nodes } else { &mut doubtful }.push(id);
+        nodes.push(id);
     });
-    add("Project packages", "Install the packages again before you use the project.", true, packages);
-    add("Rust build data", "Cargo makes these files again when you build.", true, cargo);
     add(
-        "Other project packages and build data",
-        "A program can use these files now, or the new files can be different.",
+        "Project packages",
+        "You can install these packages again, but a new install does not restore your own changes in them.",
         false,
-        doubtful,
+        packages,
     );
+    add("Rust build data", "Cargo makes these files again when you build.", true, cargo);
+    add("Other build data", "A program can use these files now, or the new files can be different.", false, doubtful);
     tidy(tree, groups, MIN_SIZE)
 }
 
@@ -547,15 +546,13 @@ mod tests {
         let groups = find(&tree, Some(Path::new("/Users/demo")));
         let get = |title| paths(&tree, &groups, title).unwrap();
         assert_eq!(groups.len(), 3);
-        assert_eq!(get("Project packages"), (true, disk(&["a/node_modules", "py/.venv"])));
+        assert_eq!(get("Project packages"), (false, disk(&["a/node_modules", "no-lock/node_modules", "py/.venv"])));
         assert_eq!(get("Rust build data"), (true, disk(&["rust/target"])));
-        let other = "Other project packages and build data";
-        assert_eq!(get(other), (false, disk(&["no-lock/node_modules", "old/target"])));
+        assert_eq!(get("Other build data"), (false, disk(&["old/target"])));
 
         // On an SSH host, all of them are doubtful.
         let groups = find(&tree, None);
-        assert_eq!(groups.len(), 1);
-        assert_eq!((groups[0].certain, groups[0].nodes.len()), (false, 5));
+        assert!(groups.len() == 3 && groups.iter().all(|g| !g.certain));
     }
 
     #[test]
@@ -576,9 +573,9 @@ mod tests {
         let groups = find(&tree, None);
         let get = |title| paths(&tree, &groups, title).unwrap();
         assert_eq!(groups.len(), 4);
-        assert_eq!(get("Package manager caches"), (true, vec!["/home/pi/.cache/pip".into()]));
+        assert_eq!(get("Package manager caches"), (false, vec!["/home/pi/.cache/pip".into()]));
         assert_eq!(get("Other caches"), (false, vec!["/home/pi/.cache/other".into()]));
-        assert_eq!(get("System package downloads"), (true, vec!["/var/cache/apt/archives/a.deb".into()]));
+        assert_eq!(get("System package downloads"), (false, vec!["/var/cache/apt/archives/a.deb".into()]));
         let logs = vec!["/var/log/syslog.1".into(), "/var/log/nginx/access.log.2.gz".into()];
         assert_eq!(get("Old system logs"), (false, logs));
 

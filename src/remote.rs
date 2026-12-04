@@ -7,7 +7,6 @@ use crate::remove::{CHANGED, PROTECTED, Removal, VOLUME, refused};
 use crate::tree::Entry;
 use crate::volumes::{Kind, Volume};
 use crate::{Item, NodeId, Progress, Tree};
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv6Addr;
@@ -456,8 +455,6 @@ struct Builder {
     tree: Tree,
     /// The current directory and its parents. `find` writes the content of a directory immediately after it.
     parents: Vec<(Vec<u8>, NodeId)>,
-    /// Device and inode of the files with more than one name.
-    links: HashSet<(u64, u64)>,
     has_root: bool,
     bytes: u64,
     memory: usize,
@@ -466,7 +463,7 @@ struct Builder {
 impl Builder {
     fn new(root: &Path) -> Self {
         let parents = vec![(b".".to_vec(), Tree::ROOT)];
-        Self { tree: Tree::new(root), parents, links: HashSet::new(), has_root: false, bytes: 0, memory: 0 }
+        Self { tree: Tree::new(root), parents, has_root: false, bytes: 0, memory: 0 }
     }
 
     fn add(&mut self, line: &[u8], progress: &Progress) -> io::Result<()> {
@@ -496,18 +493,22 @@ impl Builder {
 
         let is_dir = entry.mode & 0xf000 == 0x4000;
         let is_link = !is_dir && entry.links > 1;
-        let size = if is_link && !self.links.insert(entry.id) { 0 } else { entry.size };
         self.memory += 80 + name.len() + if is_link { 40 } else { 0 };
         if self.memory > MAX_MEMORY {
             return Err(invalid("This directory has too many files. Select a smaller directory."));
         }
+        let RemoteEntry { modified, inode, .. } = entry;
+        let size = if is_link && self.tree.has_link(inode) { 0 } else { entry.size };
         self.bytes = self
             .bytes
             .checked_add(size)
             .filter(|&b| b <= i64::MAX as u64)
             .ok_or_else(|| invalid("The answer of the host is not valid."))?;
-        let node = Entry { name: OsStr::from_bytes(name), size, modified: entry.modified, inode: entry.id.1, is_dir };
+        let node = Entry { name: OsStr::from_bytes(name), size, modified, inode, is_dir };
         let id = self.tree.push(self.parents[level].1, &node);
+        if is_link {
+            self.tree.set_link(id);
+        }
         if is_dir {
             self.parents.push((path.to_vec(), id));
         } else {
@@ -522,7 +523,7 @@ struct RemoteEntry {
     mode: u32,
     size: u64,
     modified: i64,
-    id: (u64, u64),
+    inode: u64,
     links: u64,
 }
 
@@ -532,9 +533,11 @@ fn parse_entry(line: &[u8]) -> Option<(RemoteEntry, &[u8])> {
     let mode = u32::from_str_radix(text()?, 16).ok()?;
     let size = text()?.parse::<u64>().ok()?.checked_mul(text()?.parse().ok()?)?;
     let modified = text()?.parse().ok()?;
-    let id = (text()?.parse().ok()?, text()?.parse().ok()?);
+    // `find -xdev` stays on one device, so the inode is sufficient.
+    _ = text()?.parse::<u64>().ok()?;
+    let inode = text()?.parse().ok()?;
     let links = text()?.parse().ok()?;
-    Some((RemoteEntry { mode, size, modified, id, links }, fields.next()?))
+    Some((RemoteEntry { mode, size, modified, inode, links }, fields.next()?))
 }
 
 pub fn remove(host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {

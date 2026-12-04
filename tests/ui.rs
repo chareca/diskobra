@@ -143,11 +143,11 @@ fn demo() -> Engine {
             Ok(vec![disk("/", "/", 64, 41, Kind::Remote), disk("/srv/media", "/srv/media", 2000, 310, Kind::Remote)])
         },
         scan: |_, _| Ok(demo_tree()),
-        cleanup: |tree, _| {
+        cleanup: |tree, home| {
             let caches = ["browser", "music", "maps"].map(|n| format!("Library/Caches/com.example.{n}"));
             let caches: Vec<_> = caches.iter().map(String::as_str).collect();
             let derived = "Library/Developer/Xcode/DerivedData";
-            vec![
+            let mut groups = vec![
                 group(
                     "Xcode build data",
                     "Xcode makes these files again when you build.",
@@ -168,8 +168,8 @@ fn demo() -> Engine {
                 ),
                 group(
                     "Project packages",
-                    "Install the packages again before you use the project.",
-                    true,
+                    "You can install these packages again, but a new install does not restore your own changes in them.",
+                    false,
                     nodes(tree, &["Projects/lantern/node_modules"]),
                 ),
                 group(
@@ -184,7 +184,10 @@ fn demo() -> Engine {
                     false,
                     nodes(tree, &[".Trash/Teaser (old).mov"]),
                 ),
-            ]
+            ];
+            // On an SSH host, all the groups are doubtful.
+            groups.iter_mut().for_each(|group| group.certain &= home.is_some());
+            groups
         },
         largest: |tree, _, limit| {
             let mut files: Vec<_> = tree.ids().filter(|&n| !tree.is_dir(n)).collect();
@@ -554,6 +557,7 @@ fn removes_a_folder_only_if_an_unchanged_copy_of_its_duplicates_stays() {
         Ok(())
     };
     engine.is_unchanged = |_, item| !item.path.ends_with("Movies/Old trailers/Teaser.mov");
+    engine.removal = |_, _| Removal::Permanent;
     let mut h = with_duplicates(engine);
     h.get_by_label("Map").click();
     h.run_steps(3);
@@ -564,9 +568,11 @@ fn removes_a_folder_only_if_an_unchanged_copy_of_its_duplicates_stays() {
     click(&mut h, "Select Downloads");
     click(&mut h, "Remove…");
     wait(&mut h, "Cancel");
-    h.get_by_label("Move to Trash").click();
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
     wait(&mut h, "Nothing was removed");
     wait(&mut h, "did not find an unchanged copy");
+    assert!(find(&h, "A part of this item").is_none(), "the removal did not start");
 }
 
 #[test]
@@ -615,14 +621,14 @@ fn a_failed_permanent_removal_of_a_folder_is_possibly_not_complete() {
     const PART: &str = "A part of this item is possibly removed.";
     for (kind, error, expected) in [
         (Removal::Permanent, std::io::ErrorKind::Other, true),
-        (Removal::Permanent, std::io::ErrorKind::PermissionDenied, false),
+        (Removal::Permanent, std::io::ErrorKind::PermissionDenied, true),
         (Removal::Trash, std::io::ErrorKind::Other, false),
     ] {
         let mut engine = demo();
         engine.removal = if kind == Removal::Trash { |_, _| Removal::Trash } else { |_, _| Removal::Permanent };
         engine.remove = match error {
             std::io::ErrorKind::Other => |_, _, _| Err(std::io::Error::other("The disk does not answer.")),
-            // The engine refused the item before it removed something.
+            // The engine can also refuse an item after it removed a part.
             _ => |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "This item is protected.")),
         };
         let mut h = scanned(engine);
@@ -672,11 +678,24 @@ fn a_folder_path_keeps_its_spaces() {
 fn an_old_refresh_does_not_replace_a_new_connection() {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     static GO: AtomicU64 = AtomicU64::new(0);
+    static ENDED: AtomicU64 = AtomicU64::new(0);
+
+    /// The end of the thread. Then its result is ready.
+    struct End;
+
+    impl Drop for End {
+        fn drop(&mut self) {
+            ENDED.store(1, Relaxed);
+        }
+    }
+
+    thread_local!(static END: std::cell::OnceCell<End> = const { std::cell::OnceCell::new() });
     let mut engine = demo();
     engine.connect = |_| {
         let free = match CALLS.fetch_add(1, Relaxed) {
             0 => 41,
             1 => {
+                END.with(|end| _ = end.set(End));
                 until(|| GO.load(Relaxed) == 1);
                 7
             }
@@ -698,10 +717,8 @@ fn an_old_refresh_does_not_replace_a_new_connection() {
     h.get_by_label("pi@raspberry.example").click();
     wait(&mut h, "52 GB free");
     GO.store(1, Relaxed);
-    for _ in 0..40 {
-        h.step();
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    until(|| ENDED.load(Relaxed) == 1);
+    h.run_steps(3);
     assert!(find(&h, "52 GB free").is_some() && find(&h, ", 7 GB free").is_none());
 }
 
@@ -813,13 +830,37 @@ fn logs_a_scan_that_the_user_stops() {
         Err(std::io::ErrorKind::Interrupted.into())
     };
     // The log can have lines of earlier test runs.
-    let path = format!("/stopped-by-test-{}", std::process::id());
-    let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some(&path));
-    wait(&mut h, "Stop");
-    h.get_by_role_and_label(Role::Button, "Stop").click();
-    h.run_steps(3);
-    let log = std::fs::read_to_string(engine::log::DIR.get().unwrap().join("diskobra.jsonl")).unwrap_or_default();
-    assert!(log.lines().any(|l| l.contains(&path) && l.contains("\"result\":\"stopped\"")));
+    let paths = ["a", "b", "c"].map(|name| format!("/stopped-{name}-{}", std::process::id()));
+    for path in &paths {
+        let mut h = harness(engine.clone(), vec2(1180.0, 760.0), Theme::Dark, Some(path));
+        wait(&mut h, "Stop");
+        h.get_by_role_and_label(Role::Button, "Stop").click();
+        h.run_steps(3);
+        // The app closes now.
+        eframe::App::on_exit(h.state_mut());
+    }
+    let log = std::fs::read_to_string(engine::log::DIR.get().unwrap().join("diskobra.jsonl")).unwrap();
+    let place = |path| log.lines().position(|l| l.contains(path) && l.contains("\"result\":\"stopped\"")).unwrap();
+    assert!(paths.iter().map(place).is_sorted());
+}
+
+#[test]
+fn a_long_list_shows_only_its_visible_rows() {
+    let mut h = scanned(long_list());
+    let count = |h: &Harness<'static, App>| h.get_all_by_label_contains("Select File").count();
+    assert!((10..40).contains(&count(&h)), "{}", count(&h));
+    let last = h.get_all_by_label_contains("Select File").last().unwrap().rect().bottom();
+    assert!(last > 700.0, "the rows fill the list: {last}");
+
+    // The arrow keys go to rows that were not visible.
+    h.get_by_label_contains("Select File 00000").focus();
+    h.run_steps(2);
+    for _ in 0..40 {
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+        h.run_steps(2);
+    }
+    assert!(h.get_by_label_contains("Select File 00040").is_focused());
+    h.get_by_label_contains("41 items · ");
 }
 
 /// The selected rows of the map, from top to bottom.
@@ -1846,12 +1887,28 @@ fn gpu_snapshot_scan() {
     save(&mut h, "scan");
 }
 
+/// A folder with 100,000 files.
+fn long_list() -> Engine {
+    let mut engine = full_disk();
+    engine.scan = |_, _| {
+        let mut tree = Tree::new(Path::new("/"));
+        for i in 0..100_000_u64 {
+            let name = format!("File {i:05}");
+            let size = (200_000 - i) * 1000;
+            tree.push(Tree::ROOT, &Entry { name: name.as_ref(), size, modified: 1, inode: 1, is_dir: false });
+        }
+        tree.finish();
+        Ok(tree)
+    };
+    engine
+}
+
 /// The work of one frame on a large screen, without the GPU: `cargo test --release --test ui frame_time -- --ignored --nocapture`
 #[test]
 #[ignore = "only useful in a release build"]
 fn frame_time() {
     log_to_target();
-    for (name, engine) in [("scan", endless(demo())), ("map", demo())] {
+    for (name, engine) in [("scan", endless(demo())), ("map", demo()), ("100,000 rows", long_list())] {
         let builder = Harness::builder().with_size(vec2(2560.0, 1406.0) / 1.3).with_pixels_per_point(2.6);
         let mut h: Harness<'static, App> = builder.build_eframe(|cc| App::new(cc, engine, Some("/".into())));
         h.run_steps(40);

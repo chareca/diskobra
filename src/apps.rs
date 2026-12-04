@@ -432,13 +432,18 @@ fn find_installed(tree: &Tree, home: &Path) -> Vec<App> {
     apps
 }
 
+/// The `Applications` directories. The root of the tree can be the last or the second one.
+fn app_dirs(tree: &Tree, home: &Path) -> impl Iterator<Item = NodeId> {
+    let root = Path::new(tree.name(Tree::ROOT));
+    let dirs = [root.join("Applications"), home.join("Applications"), "/Applications".into()];
+    dirs.into_iter().filter_map(|dir| tree.find(&dir))
+}
+
 /// The apps in the `Applications` directories, and in the folders there.
 fn app_nodes(tree: &Tree, home: &Path) -> HashSet<NodeId> {
-    let root = Path::new(tree.name(Tree::ROOT));
     let mut nodes = HashSet::new();
-    // The root of the tree can be the last or the second one.
-    for dir in [root.join("Applications"), home.join("Applications"), "/Applications".into()] {
-        for id in tree.find(&dir).iter().flat_map(|&d| tree.children(d)).filter(|&c| tree.is_dir(c)) {
+    for dir in app_dirs(tree, home) {
+        for id in tree.children(dir).filter(|&c| tree.is_dir(c)) {
             if is_app(tree, id) {
                 nodes.insert(id);
             } else {
@@ -622,7 +627,9 @@ impl Evidence {
                     tree.name(a) == ".Trash" || (tree.name(a) == "System" && tree.parent(a) == Some(Tree::ROOT))
                 })
         };
-        let signatures_read = AtomicBool::new(true);
+        // If the scan did not read all of these directories, an app can be missing.
+        let signatures_read =
+            AtomicBool::new(app_dirs(tree, home).all(|dir| !tree.is_unread(dir) && !tree.is_in_cloud(dir)));
         let fail = |id: NodeId| {
             if ancestors(tree, id).any(|a| tree.name(a) == "Applications") {
                 signatures_read.store(false, Relaxed);
@@ -1315,6 +1322,26 @@ mod tests {
         // A script has no signature.
         fs::write(&damaged, "#!/bin/sh\necho 'this program is a script'\n").unwrap();
         assert_eq!(disk.app("com.acme.One"), expect(&[("App data", container)]));
+    }
+
+    #[test]
+    fn a_group_container_is_not_certain_if_an_app_can_be_missing() {
+        let disk = Disk::new("missing");
+        disk.bundle("Applications/One.app", "com.acme.One", "One", "");
+        disk.sign("Applications/One.app", &[("com.apple.security.application-groups", "group.acme.one")]);
+        disk.files(&["Users/n/Applications/a"]);
+        disk.library(&["Group Containers/group.acme.one/Library/Caches/a"]);
+        let title = |change: fn(&mut Tree, NodeId), dir: &str| {
+            let mut tree = disk.scan();
+            let node = tree.find(&disk.0.join(dir)).unwrap();
+            change(&mut tree, node);
+            installed(&tree, &disk.home())[0].files[0].title.clone()
+        };
+        assert_eq!(title(|_, _| (), "Applications"), "App data");
+        for dir in ["Applications", "Users/n/Applications"] {
+            assert_eq!(title(Tree::set_unread, dir), "Shared data");
+            assert_eq!(title(Tree::set_cloud, dir), "Shared data");
+        }
     }
 
     #[test]

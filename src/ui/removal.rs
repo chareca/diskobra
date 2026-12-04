@@ -2,7 +2,7 @@
 
 use super::results::show_in_finder;
 use super::theme;
-use super::{Engine, Task, failure, text};
+use super::{Engine, Task, complete_log, failure, text};
 use eframe::egui::*;
 use engine::i18n::t;
 use engine::remove::Removal;
@@ -28,6 +28,8 @@ pub struct Item {
 const WAITING: u8 = 0;
 const REMOVED: u8 = 1;
 const FAILED: u8 = 2;
+/// The removal did not start, because no unchanged copy of a duplicate file stays.
+const KEPT: u8 = 3;
 
 pub type Copies = Arc<[engine::Item]>;
 
@@ -96,7 +98,7 @@ pub fn status_text(items: &[Item]) -> String {
     for item in items {
         match item.status.load(Relaxed) {
             REMOVED => removed += 1,
-            FAILED => errors += 1,
+            FAILED | KEPT => errors += 1,
             _ => {}
         }
     }
@@ -151,6 +153,8 @@ impl State {
         let (remove, is_unchanged) = (engine.remove, engine.is_unchanged);
         let (source, list) = (source.clone(), items.clone());
         let task = Task::start(ctx, move |progress| {
+            // The events of this removal come after the event of its scan.
+            complete_log();
             let mut results = Vec::new();
             for item in list.iter() {
                 if progress.cancel.load(Relaxed) {
@@ -163,9 +167,14 @@ impl State {
                 } else {
                     let reason = "Diskobra did not find an unchanged copy of a duplicate file. Thus it kept this item.";
                     engine::log::event("remove_duplicate", &item.found.path.to_string_lossy(), "refused", reason);
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
+                    Err(io::Error::other(reason))
                 };
-                item.status.store(if result.is_ok() { REMOVED } else { FAILED }, Relaxed);
+                let status = match result {
+                    Ok(()) => REMOVED,
+                    Err(_) if safe => FAILED,
+                    Err(_) => KEPT,
+                };
+                item.status.store(status, Relaxed);
                 results.push(result);
             }
             results
@@ -208,9 +217,9 @@ impl State {
                 }
                 Err(error) => {
                     let mut text = failure(&error);
-                    // The engine refuses an item before it removes something. A different error can come later.
-                    let refused = error.kind() == io::ErrorKind::PermissionDenied && error.get_ref().is_some();
-                    if item.kind == Removal::Permanent && item.found.is_dir && !refused {
+                    // Each error can come after the engine removed a part.
+                    let started = item.status.load(Relaxed) != KEPT;
+                    if item.kind == Removal::Permanent && item.found.is_dir && started {
                         text = format!("{text}\n{}", t("A part of this item is possibly removed."));
                     }
                     errors.push((item.found.path.clone(), text));

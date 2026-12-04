@@ -286,7 +286,14 @@ fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 struct Level {
     name: CString,
     id: (libc::dev_t, libc::ino_t),
+    /// The original mode, if `enter` changed it.
+    mode: Option<libc::mode_t>,
     entries: Vec<CString>,
+}
+
+fn set_mode(dir: &OwnedFd, mode: libc::mode_t) -> io::Result<()> {
+    // SAFETY: `fchmod` has no memory conditions.
+    check(unsafe { libc::fchmod(dir.as_raw_fd(), mode) }).map(drop)
 }
 
 /// Opens a directory of the item to remove its content.
@@ -297,13 +304,30 @@ fn enter(parent: &OwnedFd, name: CString, stat: &libc::stat, examine: bool) -> i
     if (opened.st_dev, opened.st_ino) != id {
         return Err(refused(CHANGED));
     }
-    if !examine && opened.st_mode & libc::S_IWUSR == 0 {
-        // Go makes such directories. If this fails, the removal of the first entry gives the error.
-        // SAFETY: `fchmod` has no memory conditions.
-        unsafe { libc::fchmod(dir.as_raw_fd(), (opened.st_mode & 0o7777) | libc::S_IWUSR) };
+    let original = opened.st_mode & 0o7777;
+    let mut mode = None;
+    // Go makes directories that the owner cannot write. If this fails, the removal of the first entry gives the error.
+    if !examine && original & libc::S_IWUSR == 0 && set_mode(&dir, original | libc::S_IWUSR).is_ok() {
+        mode = Some(original);
     }
-    let entries = names(&dir)?;
-    Ok((dir, Level { name, id, entries }))
+    let entries = names(&dir).inspect_err(|_| _ = mode.map(|m| set_mode(&dir, m)))?;
+    Ok((dir, Level { name, id, mode, entries }))
+}
+
+/// Gives the directories that stay after a failure their original mode.
+fn restore(parent: &OwnedFd, levels: &[Level]) -> io::Result<()> {
+    let mut dir = parent.try_clone()?;
+    for level in levels {
+        dir = open_at(dir.as_raw_fd(), &level.name, libc::O_NOFOLLOW)?;
+        let opened = stat_at(&dir, c".")?;
+        if (opened.st_dev, opened.st_ino) != level.id {
+            return Err(refused(CHANGED));
+        }
+        if let Some(mode) = level.mode {
+            set_mode(&dir, mode)?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes an entry of an open directory and all its content. It does not follow links and does not enter a volume.
@@ -323,43 +347,48 @@ fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat, examine: bool) ->
     }
     let (mut dir, top) = enter(parent, name.into(), stat, examine)?;
     let mut levels = vec![top];
-    while let Some(level) = levels.last_mut() {
-        if let Some(entry) = level.entries.pop() {
-            let found = stat_at(&dir, &entry)?;
-            if found.st_dev != stat.st_dev {
-                return Err(refused(VOLUME));
-            }
-            if is_dir(&found) {
-                let (inner, level) = enter(&dir, entry, &found, examine)?;
-                dir = inner;
-                levels.push(level);
+    let mut remove = || {
+        while let Some(level) = levels.last_mut() {
+            if let Some(entry) = level.entries.pop() {
+                let found = stat_at(&dir, &entry)?;
+                if found.st_dev != stat.st_dev {
+                    return Err(refused(VOLUME));
+                }
+                if is_dir(&found) {
+                    let (inner, level) = enter(&dir, entry, &found, examine)?;
+                    dir = inner;
+                    levels.push(level);
+                } else {
+                    unlink(&dir, &entry, 0)?;
+                }
+            } else if let [.., above, empty] = levels.as_slice() {
+                dir = open_at(dir.as_raw_fd(), c"..", libc::O_SEARCH)?;
+                let opened = stat_at(&dir, c".")?;
+                // Another process can move the directory to a different place.
+                if (opened.st_dev, opened.st_ino) != above.id {
+                    return Err(refused(CHANGED));
+                }
+                unlink(&dir, &empty.name, libc::AT_REMOVEDIR)?;
+                levels.pop();
             } else {
-                unlink(&dir, &entry, 0)?;
+                break;
             }
-        } else if let [.., above, empty] = levels.as_slice() {
-            dir = open_at(dir.as_raw_fd(), c"..", libc::O_SEARCH)?;
-            let opened = stat_at(&dir, c".")?;
-            // Another process can move the directory to a different place.
-            if (opened.st_dev, opened.st_ino) != above.id {
-                return Err(refused(CHANGED));
-            }
-            unlink(&dir, &empty.name, libc::AT_REMOVEDIR)?;
-            levels.pop();
-        } else {
-            break;
         }
-    }
-    unlink(parent, name, libc::AT_REMOVEDIR)
+        unlink(parent, name, libc::AT_REMOVEDIR)
+    };
+    remove().inspect_err(|_| {
+        // The error of the removal is more important than an error here.
+        _ = restore(parent, &levels);
+    })
 }
 
-/// A directory with its content only in the cloud gives an error: macOS has no public function that removes it without a
-/// download of its list. This function uses its own thread, because the policy against downloads stays active until the end of the thread.
-fn remove_without_download(found: &Found) -> io::Result<()> {
+/// A directory with its content only in the cloud gives an error: macOS has no public function to remove it without a
+/// download of its list. This function uses its own thread, because the policy against downloads stays active until the
+/// end of the thread.
+fn remove_without_download(found: &Found, examine: bool) -> io::Result<()> {
     let remove = || {
         crate::scan::forbid_downloads()?;
-        // A part that cannot be opened stops the removal before the other parts are gone.
-        remove_at(&found.parent, &found.name, &found.stat, true)?;
-        remove_at(&found.parent, &found.name, &found.stat, false)
+        remove_at(&found.parent, &found.name, &found.stat, examine)
     };
     thread::scope(|s| s.spawn(remove).join())
         .unwrap_or_else(|_| Err(io::Error::other("The removal stopped because of an internal error.")))
@@ -384,6 +413,17 @@ pub fn remove(root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
 }
 
 fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -> io::Result<()> {
+    remove_after(|found| remove_without_download(found, true), root, item, confirmed, home)
+}
+
+/// `preflight` opens all the directories before a permanent removal, and can need some time.
+fn remove_after(
+    preflight: impl Fn(&Found) -> io::Result<()>,
+    root: &Path,
+    item: &Item,
+    confirmed: Removal,
+    home: &Path,
+) -> io::Result<()> {
     let examine = || {
         let path = Found::new(root, item)?.path()?;
         guard(&path, home)?;
@@ -394,14 +434,22 @@ fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -
     };
     let event = if confirmed == Removal::Trash { "trash" } else { "remove" };
     let target = item.path.to_string_lossy();
-    let path = examine().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
+    let prepare = || {
+        if confirmed == Removal::Permanent {
+            examine()?;
+            preflight(&Found::new(root, item)?)?;
+        }
+        // The user can restore the item from the Trash during the preflight, so all the checks come after it.
+        examine()
+    };
+    let path = prepare().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
     // If the app stops during the removal, the log still shows it.
     crate::log::event(event, &target, "started", "");
     // The guard and the log need some time. Find the item again, immediately before the removal.
     let result = Found::new(root, item).and_then(|found| match confirmed {
         _ if found.path()? != path => Err(refused(CHANGED)),
         Removal::Trash => move_to_trash(&path),
-        Removal::Permanent => remove_without_download(&found),
+        Removal::Permanent => remove_without_download(&found, false),
     });
     match &result {
         Ok(()) => crate::log::event(event, &target, "ok", ""),
@@ -665,6 +713,21 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_item_that_leaves_the_trash_during_the_preflight() {
+        let t = Temp::new("restored");
+        t.file("home/.Trash/Bundle/Cache/x");
+        let (trashed, restored) = (t.0.join("home/.Trash/Bundle"), t.0.join("home/Bundle"));
+        let item = t.item(&trashed.join("Cache"));
+        let restore = |found: &Found| {
+            remove_without_download(found, true)?;
+            fs::rename(&trashed, &restored)
+        };
+        let error = remove_after(restore, &t.0, &item, Removal::Permanent, &t.home()).unwrap_err();
+        assert_eq!(error.to_string(), CHANGED);
+        assert!(restored.join("Cache/x").exists());
+    }
+
+    #[test]
     fn removes_directories_that_the_owner_cannot_write() {
         let t = Temp::new("locked");
         t.file("home/.Trash/mod/sub/x");
@@ -677,6 +740,28 @@ mod tests {
         t.remove(&t.0.join("home/.Trash/mod"), Removal::Permanent).unwrap();
         assert!(!t.0.join("home/.Trash/mod").exists());
         assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555);
+    }
+
+    #[test]
+    fn restores_the_mode_of_directories_that_stay() {
+        let t = Temp::new("mode");
+        let top = t.dir("home/.Trash/mod");
+        let file = t.file("home/.Trash/mod/a/b/kept");
+        // The system refuses the removal of a file with this flag, also if the directory is open for changes.
+        let flag = |flag| assert!(Command::new("/usr/bin/chflags").arg(flag).arg(&file).status().unwrap().success());
+        let modes =
+            [("mod/a/b", 0o555), ("mod/a", 0o750), ("mod", 0o500)].map(|(p, m)| (t.0.join("home/.Trash").join(p), m));
+        flag("uchg");
+        for (path, mode) in &modes {
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        let result = t.remove(&top, Removal::Permanent);
+        let after = modes.each_ref().map(|(path, _)| fs::metadata(path).unwrap().mode() & 0o7777);
+        flag("nouchg");
+        assert!(result.is_err() && file.exists());
+        assert_eq!(after, modes.each_ref().map(|m| m.1));
+        t.remove(&top, Removal::Permanent).unwrap();
+        assert!(!top.exists());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The result of a scan: a compact tree of files and directories.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -50,13 +50,15 @@ struct Node {
 pub struct Tree {
     nodes: Vec<Node>,
     names: Vec<u8>,
+    /// The files with more than one name (hard links), by inode. Only one of the names has the size.
+    links: HashMap<u64, Vec<NodeId>>,
 }
 
 impl Tree {
     pub const ROOT: NodeId = 0;
 
     pub fn new(root: &Path) -> Self {
-        let mut tree = Self { nodes: Vec::new(), names: Vec::new() };
+        let mut tree = Self { nodes: Vec::new(), names: Vec::new(), links: HashMap::new() };
         tree.add(NONE, &Entry { name: root.as_os_str(), size: 0, modified: 0, inode: 0, is_dir: true });
         tree
     }
@@ -93,6 +95,20 @@ impl Tree {
     /// Call this before `finish`: the content of this node is only in the cloud, so its size is 0.
     pub fn set_cloud(&mut self, id: NodeId) {
         self.nodes[id as usize].cloud = true;
+    }
+
+    /// Call this before `finish`: the file has more than one name. Its size counts one time.
+    pub fn set_link(&mut self, id: NodeId) {
+        let names = self.links.entry(self.node(id).inode).or_default();
+        if !names.is_empty() {
+            self.nodes[id as usize].size = 0;
+        }
+        names.push(id);
+    }
+
+    /// True if the tree already has a name of this file.
+    pub(crate) fn has_link(&self, inode: u64) -> bool {
+        self.links.contains_key(&inode)
     }
 
     /// Call this before `finish`: the scan could not read all the content of this directory.
@@ -214,7 +230,7 @@ impl Tree {
 
     /// Removes nodes and their content from the tree, not from the disk.
     pub fn remove(&mut self, ids: &[NodeId]) {
-        let mut changed = HashSet::new();
+        let (mut changed, mut links) = (HashSet::new(), Vec::new());
         for &id in ids {
             if id == Self::ROOT || self.is_removed(id) {
                 continue;
@@ -230,7 +246,21 @@ impl Tree {
             let mut pending = vec![id];
             while let Some(n) = pending.pop() {
                 self.nodes[n as usize].removed = true;
+                if !self.is_dir(n) && self.size(n) > 0 && self.links.contains_key(&self.node(n).inode) {
+                    links.push(n);
+                }
                 pending.extend(self.children(n).filter(|&c| !self.is_removed(c)));
+            }
+        }
+        // The disk keeps the content of a file until its last name is gone, so a different name gets the size.
+        for removed in links {
+            let size = self.size(removed);
+            let names = &self.links[&self.node(removed).inode];
+            let mut next = names.iter().copied().find(|&n| !self.is_removed(n));
+            while let Some(n) = next {
+                self.nodes[n as usize].size += size;
+                next = self.parent(n);
+                changed.extend(next);
             }
         }
         // The deepest directories are first, because the mark of a parent comes from its children.
@@ -298,6 +328,23 @@ mod tests {
         t.set_unread(secret);
         t.finish();
         assert!(t.is_unread(secret) && t.is_unread(data) && !t.is_unread(other));
+    }
+
+    #[test]
+    fn a_file_keeps_its_size_until_its_last_name_is_gone() {
+        let mut t = Tree::new(Path::new("/r"));
+        let add = |t: &mut Tree, parent, inode, is_dir| {
+            t.push(parent, &Entry { name: OsStr::new("n"), size: 40, modified: 1, inode, is_dir })
+        };
+        let (a, b) = (add(&mut t, Tree::ROOT, 7, false), add(&mut t, Tree::ROOT, 7, false));
+        t.set_link(a);
+        t.set_link(b);
+        t.finish();
+        assert_eq!((t.size(a), t.size(b), t.size(Tree::ROOT)), (40, 0, 40));
+        t.remove(&[a]);
+        assert_eq!((t.size(b), t.size(Tree::ROOT)), (40, 40));
+        t.remove(&[b]);
+        assert_eq!(t.size(Tree::ROOT), 0);
     }
 
     #[test]
