@@ -1,21 +1,23 @@
 [package]
-name = "ronus-disk"
+name = "diskobra"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Fast disk space analyzer and cleaner for macOS"
 license = "GPL-3.0-only"
-repository = "https://github.com/chareca/ronus-disk"
+repository = "https://github.com/chareca/diskobra"
 publish = false
 
 [lib]
-name = "ronus"
+name = "engine"
 
 [dependencies]
 blake3 = "1.8"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "persistence", "wgpu", "accesskit"] }
 libc = "0.2"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSLocale", "NSArray", "NSString"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSBitmapImageRep", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSMenu", "NSMenuItem", "NSResponder", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSLocale", "NSString"] }
 plist = { version = "1.10", default-features = false }
 rayon = "1.12"
 trash = "5.4"

@@ -3,17 +3,19 @@
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use eframe::egui::{Color32, Key, Modifiers, Theme, Vec2, vec2};
+use eframe::egui::accesskit::Role;
+use eframe::egui::{Color32, Key, Modifiers, Shape, Theme, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
-use ronus::remove::Removal;
-use ronus::tree::Entry;
-use ronus::volumes::{Kind, Volume};
-use ronus::{Group, NodeId, Source, Tree};
+use engine::remove::Removal;
+use engine::tree::Entry;
+use engine::volumes::{Kind, Volume};
+use engine::{Group, NodeId, Source, Tree};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+use ui::skin::Skin;
 use ui::{App, Engine};
 
 const GB: u64 = 1_000_000_000;
@@ -48,10 +50,10 @@ const FILES: &[(&str, u64)] = &[
     ("Users/demo/Downloads/Interview, camera B.mov", 14_900),
     ("Users/demo/Downloads/Teaser.mov", 2_310),
     ("Users/demo/.Trash/Teaser (old).mov", 3_300),
-    ("Applications/Sketchpad.app", 3_200),
-    ("Applications/Video Studio.app", 5_900),
-    ("Applications/Browser.app", 1_300),
-    ("Applications/Chess Club.app", 420),
+    ("Applications/Sketchpad.app/Contents", 3_200),
+    ("Applications/Video Studio.app/Contents", 5_900),
+    ("Applications/Browser.app/Contents", 1_300),
+    ("Applications/Chess Club.app/Contents", 420),
     ("Library/Audio/Loops", 9_200),
     ("Library/Developer/Tools", 4_300),
     ("System/Library/System files", 11_700),
@@ -61,6 +63,10 @@ const FILES: &[(&str, u64)] = &[
 ];
 
 fn demo_tree() -> Tree {
+    tree_with(&[])
+}
+
+fn tree_with(more: &[(&str, u64)]) -> Tree {
     let mut tree = Tree::new(Path::new("/"));
     let mut dirs = std::collections::HashMap::from([(PathBuf::new(), Tree::ROOT)]);
     let mut add = |path: &str, size: u64| {
@@ -75,7 +81,7 @@ fn demo_tree() -> Tree {
             });
         }
     };
-    for (path, size) in FILES.iter().filter(|(p, _)| !p.ends_with('/')) {
+    for (path, size) in FILES.iter().chain(more).filter(|(p, _)| !p.ends_with('/')) {
         add(path, size * 1_000_000);
     }
     for i in 0..60_u64 {
@@ -92,6 +98,31 @@ fn nodes(tree: &Tree, paths: &[&str]) -> Vec<NodeId> {
 
 fn group(title: &str, note: &str, certain: bool, nodes: Vec<NodeId>) -> Group {
     Group { title: title.into(), note: note.into(), certain, nodes }
+}
+
+/// An invented icon: a rounded tile with a simple form. The corners are transparent, as in macOS.
+fn demo_icon(app: &Path, side: usize) -> Option<Vec<u8>> {
+    let name = app.file_stem()?.to_str()?;
+    let seed = name.bytes().fold(7_usize, |sum, b| sum * 31 + b as usize);
+    let colors = [[236, 240, 255], [255, 196, 70], [88, 200, 250], [250, 110, 120], [120, 220, 140]];
+    let (back, form) =
+        (colors[seed % 5], [[30, 36, 66], [120, 40, 30], [16, 60, 110], [255, 250, 240], [20, 70, 50]][seed % 5]);
+    let mut pixels = Vec::with_capacity(side * side * 4);
+    for i in 0..side * side {
+        let d = |v: usize| ((v as f32 + 0.5) / side as f32 * 2.0 - 1.0) / 0.82;
+        let (x, y) = (d(i % side), d(i / side));
+        let alpha = ((1.0 - x.abs().powi(5) - y.abs().powi(5)) * side as f32 * 0.16).clamp(0.0, 1.0);
+        let inside = match seed % 3 {
+            0 => x.hypot(y) < 0.55 && x.hypot(y) > 0.25,
+            1 => x > -0.35 && x + y.abs() < 0.5,
+            _ => (x.abs() + y.abs()) < 0.6,
+        };
+        let light = 1.0 - 0.2 * (y + 1.0) / 2.0;
+        let color = if inside { form } else { back.map(|c: i32| (c as f32 * light) as i32) };
+        pixels.extend(color.map(|c| (c as f32 * alpha) as u8));
+        pixels.push((alpha * 255.0) as u8);
+    }
+    Some(pixels)
 }
 
 fn disk(name: &str, path: &str, total: u64, free: u64, kind: Kind) -> Volume {
@@ -168,7 +199,7 @@ fn demo() -> Engine {
             ]
         },
         apps: |tree, _| {
-            let app = |name: &str, files| ronus::apps::App {
+            let app = |name: &str, files| engine::apps::App {
                 name: name.into(),
                 bundle_id: format!("com.example.{name}"),
                 node: tree.find(&Path::new("/Applications").join(format!("{name}.app"))).unwrap(),
@@ -196,13 +227,18 @@ fn demo() -> Engine {
         removal: |source, _| if matches!(source, Source::Local(_)) { Removal::Trash } else { Removal::Permanent },
         remove: |_, _, _| Ok(()),
         is_unchanged: |_, _| true,
+        icon: demo_icon,
     }
 }
 
 fn harness(engine: Engine, size: Vec2, theme: Theme, path: Option<&str>) -> Harness<'static, App> {
-    ronus::log::DIR.get_or_init(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("log"));
+    scaled(engine, size, 2.0, theme, path)
+}
+
+fn scaled(engine: Engine, size: Vec2, scale: f32, theme: Theme, path: Option<&str>) -> Harness<'static, App> {
+    engine::log::DIR.get_or_init(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("log"));
     let path = path.map(PathBuf::from);
-    Harness::builder().with_size(size).with_pixels_per_point(2.0).with_theme(theme).build_eframe(|cc| {
+    Harness::builder().with_size(size).with_pixels_per_point(scale).with_theme(theme).build_eframe(|cc| {
         let mut app = App::new(cc, engine, path);
         app.still = true;
         app
@@ -239,7 +275,10 @@ fn click(h: &mut Harness<'static, App>, text: &str) {
 
 /// Clicks the row of a folder in the map. `folder` is its name with a comma.
 fn open(h: &Harness<'static, App>, folder: &str) {
-    let row = h.get_all_by_label_contains(folder).find(|n| n.accesskit_node().label().unwrap().starts_with(folder));
+    let is_row = |n: &Node<'_>| {
+        n.accesskit_node().role() == Role::Button && n.accesskit_node().label().unwrap().starts_with(folder)
+    };
+    let row = h.get_all_by_label_contains(folder).find(is_row);
     row.unwrap().click();
 }
 
@@ -312,6 +351,40 @@ fn doubtful_items_have_no_common_checkbox() {
     assert!(find(&h, " items · ").is_none(), "nothing is selected at the start");
     click(&mut h, "Select Teaser (old).mov");
     h.get_by_label("1 item · 3.30 GB");
+}
+
+#[test]
+fn a_risky_file_shows_its_reason() {
+    const REASON: &str = "Risky: The names are similar to the name of the app.";
+    let mut h = scanned(demo());
+    h.get_by_label("Apps").click();
+    wait(&mut h, "Sketchpad");
+    click(&mut h, "Sketchpad, ");
+    click(&mut h, "Possible app data, ");
+    // The reason is in the accessible name, and below the pointer or at the keyboard focus.
+    let row = format!("Oldnotes, 1.15 GB. {REASON}");
+    h.get_by_label(&row);
+    assert_eq!(h.query_all_by_label_contains(REASON).count(), 1, "only the file itself");
+    h.get_by_label("Select Oldnotes, 1.15 GB").focus();
+    h.run_steps(5);
+    assert!(h.query_all_by_label_contains(REASON).count() > 1, "the hint for the keyboard");
+
+    // The app has the mark when the user selects the file.
+    click(&mut h, "Select Oldnotes");
+    h.get_by_label_contains(&format!("Sketchpad, 5.80 GB. {REASON}"));
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Risky: Oldnotes. The names are similar to the name of the app.");
+    click(&mut h, "Cancel");
+
+    // A folder around the file is also risky.
+    click(&mut h, "Clear");
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    click(&mut h, "Select Users");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Risky: Users. The names are similar to the name of the app.");
 }
 
 #[test]
@@ -512,9 +585,9 @@ fn logs_a_scan_that_the_user_stops() {
     let path = format!("/stopped-by-test-{}", std::process::id());
     let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some(&path));
     wait(&mut h, "Stop");
-    h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Stop").click();
+    h.get_by_role_and_label(Role::Button, "Stop").click();
     h.run_steps(3);
-    let log = std::fs::read_to_string(ronus::log::DIR.get().unwrap().join("ronus-disk.jsonl")).unwrap_or_default();
+    let log = std::fs::read_to_string(engine::log::DIR.get().unwrap().join("diskobra.jsonl")).unwrap_or_default();
     assert!(log.lines().any(|l| l.contains(&path) && l.contains("\"result\":\"stopped\"")));
 }
 
@@ -611,6 +684,7 @@ fn animations_do_not_block_the_user() {
     h.state_mut().still = false;
     // The first picture after a scan moves for approximately one second.
     h.get_by_label("Scan again").click();
+    h.run_steps(2);
     wait(&mut h, "Clean up");
     h.get_by_label("Clean up").click();
     h.run_steps(1);
@@ -622,6 +696,84 @@ fn animations_do_not_block_the_user() {
     wait(&mut h, "Cancel");
     h.get_by_label("Move to Trash").click();
     wait(&mut h, "Removed 1 item");
+}
+
+/// A folder with almost all the content of the disk, as a home folder in `/Users`.
+fn home_tree() -> Tree {
+    let mut tree = Tree::new(Path::new("/"));
+    let mut add = |parent, name: &str, mb: u64, is_dir| {
+        let entry = Entry { name: name.as_ref(), size: mb * 1_000_000, modified: 1, inode: 1, is_dir };
+        tree.push(parent, &entry)
+    };
+    let home = add(Tree::ROOT, "sam", 0, true);
+    for (i, name) in ["Movies", "Library", "Pictures", "Projects", "Music", "Downloads"].into_iter().enumerate() {
+        let dir = add(home, name, 0, true);
+        add(dir, "data", 180_000 >> i, false);
+        add(dir, "more", 90_000 >> i, false);
+    }
+    for i in 0..30 {
+        add(home, &format!("note {i:02}"), 40 - i, false);
+    }
+    add(Tree::ROOT, "Shared", 18, false);
+    add(Tree::ROOT, ".localized", 0, false);
+    tree.finish();
+    tree
+}
+
+fn home_folder() -> Harness<'static, App> {
+    let mut engine = demo();
+    engine.scan = |_, _| Ok(home_tree());
+    // All the rows are visible.
+    let mut h = harness(engine, vec2(1180.0, 1000.0), Theme::Dark, Some("/"));
+    wait(&mut h, "Clean up");
+    h
+}
+
+#[test]
+fn a_folder_with_almost_all_the_content_shows_its_content() {
+    let mut h = home_folder();
+    // The folder stays, and the largest items in it are below it, indented.
+    let left = |h: &Harness<'static, App>, label: &str| h.get_by_label_contains(label).rect().left();
+    assert!(left(&h, "Select Movies, 270 GB") > left(&h, "Select sam, "));
+    assert_eq!(left(&h, "Select Shared, "), left(&h, "Select sam, "));
+    h.get_by_label("20 smaller items, 410 MB");
+    let [ribbon, list] = colors(&h);
+    for color in &Skin::default().parts() {
+        assert!(ribbon.contains(color) && list.contains(color), "{color:?}");
+    }
+
+    // An item in a selected folder counts one time, also in a range.
+    click(&mut h, "Select Movies");
+    h.get_by_label("1 item · 270 GB");
+    shift_click(&mut h, "Select Pictures");
+    h.get_by_label("3 items · 472.50 GB");
+    click(&mut h, "Select sam");
+    h.get_by_label_contains("1 item · 532");
+    assert!(is_disabled(&h, "Select Movies, 270 GB"));
+    click(&mut h, "Clear");
+    click(&mut h, "Select sam");
+    shift_click(&mut h, "Select Shared");
+    h.get_by_label_contains("2 items · 532");
+    click(&mut h, "Select sam");
+    h.get_by_label("1 item · 18 MB");
+
+    // A click opens an indented folder.
+    open(&h, "Library, ");
+    h.run_steps(3);
+    assert!(find(&h, "Select data").is_some() && find(&h, "Select sam").is_none());
+}
+
+#[test]
+fn gpu_snapshot_home_folder() {
+    let mut h = home_folder();
+    h.remove_cursor();
+    h.run_steps(3);
+    save(&mut h, "home");
+    h.get_by_label_contains("Select sam, ").hover();
+    let place = h.get_by_label_contains("Select sam, ").rect().right_center() + vec2(90.0, 0.0);
+    h.hover_at(place);
+    h.run_steps(3);
+    save(&mut h, "home-hover");
 }
 
 /// The colors of the cells at the left (the ribbon) and at the right (the list) of the window.
@@ -646,28 +798,111 @@ fn the_list_has_the_colors_of_the_ribbon() {
     h.remove_cursor();
     h.run_steps(3);
     let [ribbon, list] = colors(&h);
-    for color in &ui::pixels::PARTS[..8] {
+    let parts = Skin::default().parts();
+    for color in &parts[..8] {
         assert!(ribbon.contains(color) && list.contains(color), "{color:?}");
     }
-    assert!(!ribbon.contains(&ui::pixels::PARTS[8]) && !list.contains(&ui::pixels::PARTS[8]));
+    assert!(!ribbon.contains(&parts[8]) && !list.contains(&parts[8]));
+}
+
+/// Connects to an SSH host on the first screen.
+fn connected(engine: Engine) -> Harness<'static, App> {
+    let mut h = harness(engine, vec2(1180.0, 900.0), Theme::Dark, None);
+    wait(&mut h, "Macintosh HD");
+    address(&h).focus();
+    h.run_steps(2);
+    address(&h).type_text("pi@raspberry.example");
+    h.run_steps(2);
+    click(&mut h, "Connect");
+    wait(&mut h, "Scan / on pi@raspberry.example");
+    h
+}
+
+fn address<'h>(h: &'h Harness<'static, App>) -> Node<'h> {
+    h.get_by_role_and_label(Role::TextInput, "Computer with SSH")
+}
+
+#[test]
+fn forget_removes_the_disks_of_the_host() {
+    let mut h = connected(demo());
+    click(&mut h, "Forget pi@raspberry.example");
+    assert!(find(&h, "pi@raspberry.example").is_none());
+    h.get_by_label("Scan Macintosh HD");
+}
+
+#[test]
+fn a_refresh_of_an_ssh_disk_changes_only_its_space() {
+    static REMOVED: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.connect = |_| {
+        let free = 41 + 6 * REMOVED.load(Relaxed);
+        Ok(vec![disk("/", "/", 64, free, Kind::Remote), disk("/srv/media", "/srv/media", 2000, 310, Kind::Remote)])
+    };
+    engine.remove = |_, _, _| {
+        REMOVED.store(1, Relaxed);
+        Ok(())
+    };
+    let mut h = connected(engine);
+    // The user starts to write the address of a different host.
+    address(&h).focus();
+    h.run_steps(2);
+    address(&h).type_text("nas");
+    h.run_steps(2);
+    click(&mut h, "/srv/media on pi");
+    click(&mut h, "Scan /srv/media on pi");
+    wait(&mut h, "Clean up");
+    click(&mut h, "Select opt");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
+    wait(&mut h, "Removed 1 item");
+    click(&mut h, "Done");
+    click(&mut h, "‹ Disks");
+    wait(&mut h, "/ on pi@raspberry.example, Disk over SSH, 47 GB free");
+    assert_eq!(address(&h).value().as_deref(), Some("nas"));
+    h.get_by_label("Scan /srv/media on pi@raspberry.example");
+    assert_eq!(h.get_all_by_label_contains("Forget ").count(), 1);
 }
 
 #[test]
 fn an_ssh_disk_has_no_views_for_macos() {
-    let mut h = harness(demo(), vec2(1180.0, 900.0), Theme::Dark, None);
-    wait(&mut h, "Macintosh HD");
-    h.get_by_label("Computer with SSH").click();
-    h.get_by_role_and_label(eframe::egui::accesskit::Role::TextInput, "Computer with SSH")
-        .type_text("pi@raspberry.example");
-    h.run_steps(2);
-    click(&mut h, "Connect");
-    wait(&mut h, "Scan / on pi@raspberry.example");
+    let mut h = connected(demo());
     click(&mut h, "Scan / on pi@raspberry.example");
     wait(&mut h, "Clean up");
     assert!(find(&h, "Large files").is_some());
     for text in ["Duplicates", "Apps", "Leftovers", "Show in Finder"] {
         assert!(find(&h, text).is_none(), "{text}");
     }
+}
+
+#[test]
+fn shows_the_unreadable_items_of_each_source() {
+    let mut engine = demo();
+    engine.scan = |_, progress| {
+        progress.denied.store(7, Relaxed);
+        Ok(demo_tree())
+    };
+    let mut h = connected(engine.clone());
+    click(&mut h, "Scan / on pi");
+    wait(&mut h, "Diskobra could not read 7 items");
+    assert!(find(&h, "Open settings").is_none());
+
+    let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some("/Volumes/Field Recorder"));
+    wait(&mut h, "Diskobra could not read 7 items");
+    assert!(find(&h, "Open settings").is_none());
+}
+
+#[test]
+fn does_not_show_technical_errors() {
+    let mut engine = demo();
+    engine.scan = |_, _| Err(std::io::Error::from_raw_os_error(20));
+    let mut h = harness(engine.clone(), vec2(1180.0, 760.0), Theme::Dark, Some("/notes.txt"));
+    wait(&mut h, "Could not scan notes.txt: Select a folder, not a file.");
+    engine.scan = |_, _| Err(std::io::Error::from_raw_os_error(5));
+    let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some("/broken"));
+    wait(&mut h, "Could not scan broken: ");
+    assert!(find(&h, "os error").is_none());
 }
 
 #[test]
@@ -683,9 +918,167 @@ fn tells_why_a_scan_failed_and_what_macos_denied() {
         Ok(demo_tree())
     };
     let mut h = scanned(engine);
-    wait(&mut h, "macOS did not let RonusDisk read 12 items");
+    wait(&mut h, "Diskobra could not read 12 items");
     click(&mut h, "Hide");
     assert!(find(&h, "12 items").is_none());
+}
+
+/// The time until the next frame that the app asks for.
+fn next_frame(h: &Harness<'static, App>) -> Duration {
+    h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap()
+}
+
+#[test]
+fn animations_stop_in_the_background() {
+    for (screen, path, engine, text) in [
+        ("start", None, full_disk(), "Macintosh HD"),
+        ("map", Some("/"), full_disk(), "Clean up"),
+        ("scan", Some("/"), endless(full_disk()), "Stop"),
+    ] {
+        let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, path);
+        wait(&mut h, text);
+        h.state_mut().still = false;
+        h.run_steps(5);
+        assert!(next_frame(&h) < Duration::from_millis(40), "{screen}: the animation is active");
+        let hidden: [fn(&mut eframe::egui::ViewportInfo); 3] =
+            [|v| v.focused = Some(false), |v| v.occluded = Some(true), |v| v.minimized = Some(true)];
+        for hide in hidden {
+            for view in h.input_mut().viewports.values_mut() {
+                (view.focused, view.occluded, view.minimized) = (Some(true), Some(false), Some(false));
+                hide(view);
+            }
+            h.run_steps(5);
+            // Only the numbers of a scan change, one time in a second.
+            let least = if screen == "scan" { Duration::from_millis(999) } else { Duration::from_secs(60) };
+            assert!(next_frame(&h) >= least, "{screen}: {:?}", next_frame(&h));
+        }
+        for view in h.input_mut().viewports.values_mut() {
+            (view.focused, view.occluded, view.minimized) = (Some(true), Some(false), Some(false));
+        }
+        h.run_steps(2);
+        assert!(next_frame(&h) < Duration::from_millis(40), "{screen}: the animation continues");
+    }
+}
+
+#[test]
+fn a_removal_ends_in_the_background() {
+    let mut h = scanned(demo());
+    h.state_mut().still = false;
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    h.run_steps(1);
+    h.input_mut().viewports.values_mut().for_each(|v| v.focused = Some(false));
+    wait(&mut h, "Removed 1 item");
+}
+
+/// Storage in the memory.
+#[derive(Default)]
+struct Memory(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for Memory {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.into(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn the_settings_are_saved_and_can_be_reset() {
+    let start = || {
+        let mut h = harness(demo(), vec2(1180.0, 900.0), Theme::Dark, None);
+        wait(&mut h, "Macintosh HD");
+        h
+    };
+    let mut h = start();
+    assert!(find(&h, "Cobra color").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run_steps(3);
+    click(&mut h, "Cobra color: Green");
+    click(&mut h, "Hat color: Ivory");
+    click(&mut h, "Eye color: Blue");
+    click(&mut h, "Background color: Gray");
+    for switch in ["Show files during a scan", "Show the cobra during a scan", "Animations"] {
+        click(&mut h, switch);
+    }
+    h.get_by_label("Light").click();
+    h.run_steps(3);
+    assert_eq!(h.ctx.theme(), Theme::Light);
+    let skin = h.state().skin;
+    let standard = Skin::default();
+    assert!(skin.cobra != standard.cobra && skin.hat != standard.hat && skin.eye != standard.eye);
+    assert!(skin.background.is_some() && !skin.files && !skin.snake && !skin.animations);
+
+    // The app has the same settings after a new start.
+    let mut storage = Memory::default();
+    eframe::App::save(h.state_mut(), &mut storage);
+    let mut again = Harness::builder().with_size(vec2(1180.0, 900.0)).build_eframe(|cc| {
+        cc.storage = Some(&storage);
+        App::new(cc, demo(), None)
+    });
+    assert!(again.state().skin == skin);
+    again.run_steps(1);
+
+    click(&mut h, "Reset to defaults");
+    assert!(h.state().skin == standard);
+    click(&mut h, "Done");
+    assert!(find(&h, "Cobra color").is_none());
+    click(&mut h, "Settings");
+    assert!(find(&h, "Cobra color").is_some());
+    // Escape closes the settings.
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(find(&h, "Cobra color").is_none());
+    // The menu of macOS calls this function.
+    ui::open_settings(&h.ctx);
+    h.run_steps(3);
+    assert!(find(&h, "Cobra color").is_some());
+}
+
+#[test]
+fn each_switch_of_the_scan_works() {
+    let cells = |files, snake, animations| {
+        let mut h = harness(endless(full_disk()), vec2(1180.0, 760.0), Theme::Dark, Some("/"));
+        h.state_mut().skin = Skin { files, snake, animations, ..Skin::default() };
+        h.state_mut().still = false;
+        wait(&mut h, "Stop");
+        h.run_steps(60);
+        h.get_by_label_contains("218 GB");
+        if !animations {
+            assert!(next_frame(&h) >= Duration::from_millis(99));
+        }
+        let meshes =
+            h.output().shapes.iter().filter_map(|s| if let Shape::Mesh(m) = &s.shape { Some(m) } else { None });
+        meshes.map(|m| m.vertices.len()).sum::<usize>()
+    };
+    let (all, no_files, no_snake, none) =
+        (cells(true, true, true), cells(false, true, true), cells(true, false, true), cells(false, false, true));
+    assert!(
+        all > no_files && all > no_snake && no_files > none && no_snake > none,
+        "{all} {no_files} {no_snake} {none}"
+    );
+    cells(true, true, false);
+}
+
+#[test]
+fn escape_in_the_settings_does_not_stop_the_scan() {
+    let mut h = harness(endless(full_disk()), vec2(1180.0, 760.0), Theme::Dark, Some("/"));
+    wait(&mut h, "Stop");
+    ui::open_settings(&h.ctx);
+    h.run_steps(3);
+    h.key_press(Key::Escape);
+    h.run_steps(3);
+    assert!(find(&h, "Stop").is_some() && find(&h, "Cobra color").is_none());
 }
 
 #[test]
@@ -742,6 +1135,280 @@ fn gpu_snapshot_screens() {
     }
 }
 
+/// The real sizes of a window: the smallest one, quarters and halves of a screen, and full screens up to 4K.
+const WINDOWS: [(f32, f32); 14] = [
+    (480.0, 430.0),
+    (600.0, 430.0),
+    (720.0, 437.0),
+    (720.0, 875.0),
+    (756.0, 950.0),
+    (960.0, 1050.0),
+    (1280.0, 1406.0),
+    (1180.0, 760.0),
+    (1440.0, 875.0),
+    (1512.0, 950.0),
+    (1920.0, 1050.0),
+    (2560.0, 1406.0),
+    (3440.0, 1406.0),
+    (3840.0, 2126.0),
+];
+
+/// The app in a window of this size. The app sets the same scale.
+fn window(engine: Engine, (w, h): (f32, f32), path: Option<&str>) -> Harness<'static, App> {
+    let zoom = ui::zoom(vec2(w, h));
+    let scale = if w > 2000.0 { zoom } else { 2.0 * zoom };
+    scaled(engine, vec2(w, h) / zoom, scale, Theme::Dark, path)
+}
+
+/// An almost full disk.
+fn full_disk() -> Engine {
+    let mut engine = demo();
+    engine.volumes = || {
+        vec![
+            disk("Macintosh HD", "/", 340, 33, Kind::Startup),
+            disk("Field Recorder", "/Volumes/Field Recorder", 1000, 820, Kind::External),
+        ]
+    };
+    engine
+}
+
+/// A scan that does not end.
+fn endless(mut engine: Engine) -> Engine {
+    engine.scan = |_, progress| {
+        progress.files.store(1_284_302, Relaxed);
+        progress.bytes.store(218 * GB, Relaxed);
+        while !progress.cancel.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(std::io::ErrorKind::Interrupted.into())
+    };
+    engine
+}
+
+/// No text goes out of its place at the sides. `complete`: no text ends with "…".
+fn examine_texts(h: &Harness<'static, App>, place: &str, complete: bool) {
+    let window = h.ctx.content_rect();
+    let mut shapes: Vec<_> = h.output().shapes.iter().map(|s| (s.clip_rect, &s.shape)).collect();
+    while let Some((clip, shape)) = shapes.pop() {
+        match shape {
+            Shape::Vec(inner) => shapes.extend(inner.iter().map(|s| (clip, s))),
+            Shape::Text(text) => {
+                let rect = text.visual_bounding_rect();
+                let limit = clip.intersect(window);
+                let name = text.galley.text();
+                if rect.is_positive() && rect.intersects(limit) {
+                    let fits = rect.left() >= limit.left() - 1.0 && rect.right() <= limit.right() + 1.0;
+                    assert!(fits, "{place}: {name:?} is cut: {rect} in {limit}");
+                    // A narrow place does not break a word into letters.
+                    let words = name.split_whitespace().count().max(1);
+                    assert!(text.galley.rows.len() <= words, "{place}: {name:?} is broken");
+                    assert!(!complete || !text.galley.elided, "{place}: {name:?} is not complete");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn each_screen_fits_each_window() {
+    let mut shape = None;
+    for size in WINDOWS {
+        let place = |screen: &str| format!("{screen} at {size:?}");
+        let mut h = window(endless(full_disk()), size, Some("/"));
+        wait(&mut h, "Stop");
+        examine_texts(&h, &place("scan"), true);
+
+        let mut h = window(full_disk(), size, None);
+        wait(&mut h, "Macintosh HD");
+        examine_texts(&h, &place("start"), true);
+        h.get_by_label("Scan Macintosh HD").click_accesskit();
+        wait(&mut h, "Clean up");
+        h.remove_cursor();
+        h.run_steps(5);
+        examine_texts(&h, &place("map"), true);
+
+        // The ribbon has the most cells of all the pictures.
+        let meshes = h.output().shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        let bounds = meshes.max_by_key(|m| m.vertices.len()).unwrap().calc_bounds();
+        let form = bounds.width() / bounds.height();
+        let first = *shape.get_or_insert(form);
+        assert!((form / first - 1.0).abs() < 0.08, "{}: the spiral is not round: {bounds}", place("map"));
+        assert!(bounds.size().max_elem() <= ui::MAX_SPIRAL + 12.0, "{}: {bounds}", place("map"));
+        assert!(h.ctx.content_rect().contains_rect(bounds), "{}: {bounds}", place("map"));
+        // A name and its size are near each other.
+        let row = h.get_by_role_and_label(Role::Button, "Users, 254.62 GB").rect();
+        assert!(row.width() <= ui::MAX_LIST, "{}: {row}", place("map"));
+
+        for (view, text) in [
+            ("Clean up", "App caches"),
+            ("Large files", "Patagonia"),
+            ("Apps", "Sketchpad"),
+            ("Leftovers", "removed apps"),
+        ] {
+            h.get_by_label(view).click_accesskit();
+            wait(&mut h, text);
+            examine_texts(&h, &place(view), false);
+        }
+        h.get_by_label("Duplicates").click_accesskit();
+        h.run_steps(3);
+        examine_texts(&h, &place("Duplicates"), false);
+        h.get_by_label("Map").click_accesskit();
+        h.run_steps(3);
+        h.get_by_label_contains("Select Users").click_accesskit();
+        h.run_steps(3);
+        h.get_by_label("Remove…").click_accesskit();
+        wait(&mut h, "Cancel");
+        examine_texts(&h, &place("dialog"), true);
+    }
+}
+
+#[test]
+fn gpu_snapshot_sizes() {
+    for size in WINDOWS {
+        let name = |screen: &str| format!("size-{}x{}-{screen}", size.0, size.1);
+        let mut h = window(full_disk(), size, None);
+        wait(&mut h, "Macintosh HD");
+        save(&mut h, &name("start"));
+        h.get_by_label("Scan Macintosh HD").click_accesskit();
+        wait(&mut h, "Clean up");
+        h.remove_cursor();
+        h.run_steps(5);
+        save(&mut h, &name("map"));
+        let mut h = window(endless(full_disk()), size, Some("/"));
+        wait(&mut h, "Stop");
+        save(&mut h, &name("scan"));
+        h.get_by_label("Stop").hover();
+        h.run_steps(3);
+        save(&mut h, &name("stop"));
+    }
+}
+
+#[test]
+fn the_wave_rises_with_the_scan() {
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    let mut engine = full_disk();
+    engine.scan = |_, progress| {
+        while BYTES.load(Relaxed) < 307 * GB && !progress.cancel.load(Relaxed) {
+            progress.bytes.store(BYTES.load(Relaxed), Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(demo_tree())
+    };
+    let mut h = scaled(engine, vec2(1180.0, 760.0), 1.0, Theme::Dark, None);
+    wait(&mut h, "Macintosh HD");
+    let level = |h: &Harness<'static, App>| (h.state().wave_level().unwrap() * 100.0).round();
+    assert_eq!(level(&h), 90.0);
+    click(&mut h, "Scan Macintosh HD");
+    assert_eq!(level(&h), 0.0);
+    BYTES.store(170 * GB, Relaxed);
+    wait(&mut h, "170 GB");
+    assert_eq!(level(&h), 50.0);
+    BYTES.store(307 * GB, Relaxed);
+    wait(&mut h, "Clean up");
+    assert_eq!(level(&h), 90.0);
+}
+
+#[test]
+fn a_very_large_window_has_a_larger_interface() {
+    let zoom = [(480.0, 430.0), (1512.0, 950.0), (1280.0, 1406.0), (2560.0, 1406.0)].map(|(w, h)| ui::zoom(vec2(w, h)));
+    assert_eq!(zoom, [1.0, 1.0, 1.0, 1.3]);
+}
+
+#[test]
+fn loads_the_icons_of_visible_apps_only() {
+    static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut engine = demo();
+    engine.scan = |_, _| {
+        let mut tree = Tree::new(Path::new("/Applications"));
+        for i in 0..300_u64 {
+            let name = format!("App {i:03}.app");
+            let entry = Entry { name: name.as_ref(), size: 0, modified: 1, inode: i, is_dir: true };
+            let app = tree.push(Tree::ROOT, &entry);
+            tree.push(app, &Entry { name: "data".as_ref(), size: (900 - i) << 20, is_dir: false, ..entry });
+        }
+        tree.push(Tree::ROOT, &Entry { name: "Notes".as_ref(), size: 1 << 32, modified: 1, inode: 1, is_dir: false });
+        tree.finish();
+        Ok(tree)
+    };
+    engine.icon = |app, side| {
+        LOADED.lock().unwrap().push(app.to_owned());
+        demo_icon(app, side)
+    };
+    let mut h = scanned(engine.clone());
+    for _ in 0..80 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let loaded = LOADED.lock().unwrap().clone();
+    assert!(loaded.contains(&"/Applications/App 000.app".into()) && !loaded.contains(&"/Applications/Notes".into()));
+    assert!((10..40).contains(&loaded.len()), "{} icons", loaded.len());
+
+    // The path of an SSH disk is not a path on this Mac.
+    LOADED.lock().unwrap().clear();
+    let mut h = connected(engine);
+    click(&mut h, "Scan / on pi");
+    wait(&mut h, "Clean up");
+    h.run_steps(20);
+    assert!(LOADED.lock().unwrap().is_empty());
+}
+
+#[test]
+fn empty_items_are_in_one_row_that_opens() {
+    let mut engine = demo();
+    engine.scan = |_, _| Ok(tree_with(&[("Volumes", 0), ("tmp", 0), ("cores", 0)]));
+    let mut h = scanned(engine);
+    assert!(find(&h, "Select tmp").is_none());
+    click(&mut h, "3 empty items");
+    assert!(find(&h, "Select tmp").is_some());
+    click(&mut h, "3 empty items");
+    assert!(find(&h, "Select tmp").is_none());
+}
+
+/// The steps of one shot, at three window sizes.
+#[test]
+fn gpu_snapshot_shot() {
+    for size in [(1180.0, 760.0), (720.0, 875.0), (2560.0, 1406.0)] {
+        let zoom = ui::zoom(size.into());
+        let builder = Harness::builder().with_size(vec2(size.0, size.1) / zoom).with_pixels_per_point(zoom);
+        let mut h: Harness<'static, App> =
+            builder.with_step_dt(0.05).build_eframe(|cc| App::new(cc, endless(full_disk()), Some("/".into())));
+        h.run_steps(58);
+        for frame in 0..16 {
+            h.step();
+            save(&mut h, &format!("shot-{}-{frame:02}", size.0));
+        }
+    }
+}
+
+#[test]
+fn gpu_snapshot_settings() {
+    for (theme, size, name) in [
+        (Theme::Dark, vec2(1180.0, 760.0), "dark"),
+        (Theme::Light, vec2(1180.0, 760.0), "light"),
+        (Theme::Dark, vec2(480.0, 430.0), "small"),
+    ] {
+        let mut h = harness(full_disk(), size, theme, None);
+        wait(&mut h, "Macintosh HD");
+        ui::open_settings(&h.ctx);
+        h.run_steps(4);
+        save(&mut h, &format!("settings-{name}"));
+    }
+}
+
+#[test]
+fn gpu_snapshot_switches() {
+    for (name, snake, files) in [("no-snake", false, true), ("no-files", true, false), ("none", false, false)] {
+        let mut h = harness(endless(full_disk()), vec2(1180.0, 760.0), Theme::Dark, Some("/"));
+        h.state_mut().skin = Skin { snake, files, ..Skin::default() };
+        wait(&mut h, "Stop");
+        save(&mut h, &format!("switch-{name}"));
+    }
+}
+
 #[test]
 fn gpu_snapshot_after_removal() {
     save(&mut after_a_large_removal(), "after-removal");
@@ -761,6 +1428,20 @@ fn gpu_snapshot_scan() {
     let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some("/"));
     wait(&mut h, "Stop");
     save(&mut h, "scan");
+}
+
+/// The work of one frame on a large screen, without the GPU: `cargo test --release --test ui frame_time -- --ignored --nocapture`
+#[test]
+#[ignore = "only useful in a release build"]
+fn frame_time() {
+    for (name, engine) in [("scan", endless(demo())), ("map", demo())] {
+        let builder = Harness::builder().with_size(vec2(2560.0, 1406.0) / 1.3).with_pixels_per_point(2.6);
+        let mut h: Harness<'static, App> = builder.build_eframe(|cc| App::new(cc, engine, Some("/".into())));
+        h.run_steps(40);
+        let start = std::time::Instant::now();
+        h.run_steps(100);
+        println!("{name}: {:?} for each frame", start.elapsed() / 100);
+    }
 }
 
 /// Writes the images of the README and the app icon:
@@ -791,69 +1472,86 @@ fn gpu_snapshot_readme() {
     h.render().unwrap().save(images.join("cleanup.png")).unwrap();
 }
 
-/// The GIF: the disks, the scan, the map and a removal.
+/// The GIF: the disks, the scan, the map, and the Trash. As in the app, only the removal from the Trash is permanent.
 fn film(images: &Path) {
     static STEP: AtomicU64 = AtomicU64::new(0);
-    const SCAN: u64 = 80;
+    const SCAN: u64 = 112;
+    const EMPTY: u64 = 248;
     let mut engine = demo();
     engine.volumes =
-        || vec![disk("Macintosh HD", "/", 494, if STEP.load(Relaxed) >= 190 { 307 } else { 187 }, Kind::Startup)];
+        || vec![disk("Macintosh HD", "/", 500, if STEP.load(Relaxed) >= EMPTY { 197 } else { 47 }, Kind::Startup)];
     engine.scan = |_, progress| {
         while STEP.load(Relaxed) < SCAN && !progress.cancel.load(Relaxed) {
             let done = STEP.load(Relaxed).saturating_sub(16);
-            progress.files.store(done * 18_347, Relaxed);
-            progress.bytes.store(done * 4_790_210_000, Relaxed);
+            progress.files.store(done * 12_347, Relaxed);
+            progress.bytes.store(done * 4_728_210_000, Relaxed);
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(demo_tree())
+        Ok(tree_with(&[
+            ("Users/demo/.Trash/Drone footage 2023", 92_000),
+            ("Users/demo/.Trash/Backup of the old laptop.zip", 55_000),
+        ]))
     };
-    engine.removal = |_, _| Removal::Permanent;
+    engine.cleanup = |tree, home| {
+        let mut groups = (demo().cleanup)(tree, home);
+        groups.retain(|g| ["Xcode build data", "App caches", "Trash"].contains(&&*g.title));
+        let trash = tree.find(&Path::new(HOME).join(".Trash")).unwrap();
+        groups.last_mut().unwrap().nodes = tree.children(trash).collect();
+        groups
+    };
+    engine.removal = |_, path| {
+        assert!(path.starts_with("/Users/demo/.Trash"));
+        Removal::Permanent
+    };
     let frames = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frames");
     std::fs::create_dir_all(&frames).unwrap();
-    let builder = Harness::builder().with_size(vec2(1000.0, 640.0)).with_pixels_per_point(2.0).with_theme(Theme::Dark);
+    let builder = Harness::builder().with_size(vec2(960.0, 600.0)).with_pixels_per_point(2.0).with_theme(Theme::Dark);
     let mut h: Harness<'static, App> = builder.with_step_dt(0.05).build_eframe(|cc| App::new(cc, engine, None));
-    const FRAMES: u64 = 265;
+    const FRAMES: u64 = 324;
     for frame in 0..FRAMES {
         STEP.store(frame, Relaxed);
         match frame {
             16 => find(&h, "Scan Macintosh HD").unwrap().click_accesskit(),
-            130 => open(&h, "Users, "),
-            145 => open(&h, "demo, "),
-            165 => h.get_by_label_contains("Select Movies").click_accesskit(),
-            168 => h.get_by_label_contains("Select Downloads").click_accesskit(),
-            175 => h.get_by_label("Remove…").click_accesskit(),
-            182 => h.get_by_label_contains("I understand").click_accesskit(),
-            190 => h.get_by_label("Delete permanently").click_accesskit(),
+            178 => open(&h, "Users, "),
+            206 => h.get_by_label("Clean up").click_accesskit(),
+            222 => h.get_by_label_contains("Select Drone footage").click_accesskit(),
+            225 => h.get_by_label_contains("Select Backup of the old laptop").click_accesskit(),
+            228 => h.get_by_label_contains("Select Teaser").click_accesskit(),
+            234 => h.get_by_label("Remove…").click_accesskit(),
+            242 => h.get_by_label_contains("I understand").click_accesskit(),
+            EMPTY => h.get_by_label("Delete permanently").click_accesskit(),
+            298 => h.get_by_label("Done").click_accesskit(),
             _ => {}
         }
         h.remove_cursor();
         std::thread::sleep(Duration::from_millis(8));
         h.step();
-        let image = h.render().unwrap();
-        if frame == 64 {
-            image.save(images.join("scan.png")).unwrap();
-        }
-        image.save(frames.join(format!("{frame:03}.png"))).unwrap();
+        h.render().unwrap().save(frames.join(format!("{frame:03}.png"))).unwrap();
     }
-    let gif = "fps=20,scale=800:-1:flags=area,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=none";
+    let gif = "fps=10,scale=720:-1:flags=area,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=none:diff_mode=rectangle";
     let mut ffmpeg = std::process::Command::new("ffmpeg");
     ffmpeg.args(["-v", "error", "-y", "-framerate", "20", "-i"]).arg(frames.join("%03d.png"));
-    ffmpeg.args(["-frames:v", &FRAMES.to_string(), "-vf", gif]).arg(images.join("ronusdisk.gif"));
+    ffmpeg.args(["-frames:v", &FRAMES.to_string(), "-vf", gif]).arg(images.join("diskobra.gif"));
     assert!(ffmpeg.status().unwrap().success());
 }
 
 /// The spiral on a black squircle with the margins of a macOS icon.
 fn icon(path: &Path) {
     use eframe::egui::{Mesh, Rect, pos2};
-    use ui::pixels::{BLACK, Leds, spiral, trace};
+    use ui::pixels::{BLACK, Leds, heat_color, spiral, trace};
     let mut h = Harness::builder().with_size(vec2(1024.0, 1024.0)).build_ui(|ui| {
         ui.painter().rect_filled(ui.max_rect().expand(50.0), 0, BLACK);
         let leds = Leds::new(Rect::from_center_size(pos2(512.0, 512.0), vec2(700.0, 700.0)), 20.0, 1.0);
-        let cells = trace(leds.cols, leds.rows, spiral(leds.cols, leds.rows, 0.0).into_iter());
+        let cells = trace(
+            leds.cols,
+            leds.rows,
+            spiral(Rect::from_min_size(pos2(0.0, 0.0), vec2(leds.cols as f32, leds.rows as f32))).into_iter(),
+        );
         let mut mesh = Mesh::default();
         for (i, cell) in cells.iter().enumerate() {
             let heat = 0.22 + 0.78 * (1.0 - i as f32 / cells.len() as f32).powf(1.2);
-            leds.cell(&mut mesh, cell.at, if cell.edge { heat * 0.85 } else { heat }, 1.0);
+            let heat = if cell.depth() == 0 { heat * 0.85 } else { heat };
+            leds.cell(&mut mesh, cell.at, heat, heat_color(heat));
         }
         ui.painter().add(mesh);
     });

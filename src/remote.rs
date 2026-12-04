@@ -32,6 +32,7 @@ const OPTIONS: &[&str] = &[
     "ForwardAgent=no",
     "ForwardX11=no",
     "LogLevel=ERROR",
+    "NoHostAuthenticationForLocalhost=no",
     "PermitLocalCommand=no",
     "RemoteCommand=none",
     "RequestTTY=no",
@@ -39,11 +40,12 @@ const OPTIONS: &[&str] = &[
     "ServerAliveInterval=10",
     "SessionType=default",
     "StdinNull=no",
+    "StrictHostKeyChecking=yes",
     "Tunnel=no",
 ];
 
-const START: &[u8] = b"RonusDisk start";
-const END: &[u8] = b"RonusDisk end";
+const START: &[u8] = b"Diskobra start";
+const END: &[u8] = b"Diskobra end";
 
 /// A path has a maximum of 4096 bytes on Linux. The other values in a line are short.
 const MAX_LINE: u64 = 8192;
@@ -104,7 +106,8 @@ check() {
     [ -e "./$name" ] || [ -L "./$name" ] || { echo missing; return; }
     path=${real%/}/$name
     short=${path#/System/Volumes/Data}
-    case ${short#/private} in
+    case $short in (/private/*) short=${short#/private} ;; esac
+    case $short in
         (/usr/local/*/*|/usr/home/*/*|/run/media/*/*/*) ;;
         (/bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/lib32/*|/lib64/*|/libexec/*|/proc/*|/run/*|/sbin/*|/sys/*|/usr/*) echo protected; return ;;
         (/System/*|/Library/Keychains/*|/var/db/*|/var/lib/dpkg/*|/var/run/*) echo protected; return ;;
@@ -124,26 +127,46 @@ check() {
             mount | sed 's/^.* on \//\//; s/ ([^()]*)$//'
         fi
     )
+    # The lists and `$short` have the same form, without the prefixes of macOS.
+    plain='s/^\/System\/Volumes\/Data\//\//; s/^\/private\//\//'
     nl='
 '
     case $nl$mounts$nl in (*"$nl/$nl"*) ;; (*) echo unknown; return ;; esac
     found=$(
-        printf '%s\n' "$mounts" | while IFS= read -r used; do
-            case $used in ("$path"|"$path"/*) echo volume; break ;; esac
+        printf '%s\n' "$mounts" | sed "$plain" | while IFS= read -r used; do
+            case $used in ("$short"|"$short"/*) echo volume; break ;; esac
         done
-        { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; (cd && pwd -P); } | while IFS= read -r used; do
-            case $used in ("$path"|"$path"/*) echo protected; break ;; esac
-            case $path in ("$used"/*) secret "${path#"$used"/}" ;; esac
+        { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; (cd && pwd -P); } | sed "$plain" | while IFS= read -r used; do
+            case $used in ("$short"|"$short"/*) echo protected; break ;; esac
+            case $short in ("$used"/*) secret "${short#"$used"/}" ;; esac
         done
         # The home directories of macOS are not in /etc/passwd.
         case $short in (/home/*/*|/Users/*/*) secret "${short#/*/*/}" ;; esac
     )
     [ -z "$found" ] || { printf '%s\n' "$found"; return; }
     if changed; then echo changed; return; fi
-    one=--one-file-system
-    rm -f $one 2>/dev/null || one=
-    rm -rf $one -- "./$name"
+    # GNU, then BSD and macOS, then BusyBox.
+    for one in --one-file-system -x ''; do
+        rm -f $one 2>/dev/null && break
+    done
+    inode=$(ls -di "./$name")
+    if ! rm -rf $one -- "./$name" 2>/dev/null; then
+        unlock
+        # This can need some time. Make sure that it is the same item.
+        [ "$(ls -di "./$name")" = "$inode" ] && rm -rf $one -- "./$name"
+    fi
     if [ -e "./$name" ] || [ -L "./$name" ]; then echo exists; else echo removed; fi
+}
+# Go makes directories that their owner cannot write. `chmod` follows links, so the shell goes into each directory first
+# and makes sure that it is there.
+unlock() {
+    [ -d "./$name" ] && [ ! -L "./$name" ] || return
+    find "./$name" -xdev -type d ! -perm -200 -exec sh -c '
+        top=$(pwd -P)
+        for dir do
+            (cd -P -- "$dir" && [ "$(pwd -P)" = "${top%/}/${dir#./}" ] && chmod u+w .)
+        done
+    ' sh {} + 2>/dev/null
 }
 check
 "#;
@@ -224,24 +247,29 @@ fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
-/// Records each connection to a host. `item` is the path on the host.
+/// Records a connection to a host. `item` is the path on the host.
 fn record<T>(event: &str, host: &Host, item: &Path, result: io::Result<T>) -> io::Result<T> {
     let target = format!("{}:{}", host.as_str(), clean_to(item.as_os_str().as_bytes(), 4096));
     let Err(error) = &result else {
         crate::log::event(event, &target, "ok", "");
         return result;
     };
-    let (text, kind) = (error.to_string(), error.kind());
-    if text == KEY_CHANGED {
-        crate::log::event("ssh_host_key_changed", &target, "refused", &text);
-    }
-    let outcome = match kind {
+    record_key(host, error);
+    let outcome = match error.kind() {
         io::ErrorKind::PermissionDenied => "refused",
         io::ErrorKind::Interrupted => "canceled",
         _ => "error",
     };
-    crate::log::event(event, &target, outcome, &text);
+    crate::log::event(event, &target, outcome, &error.to_string());
     result
+}
+
+/// A changed host key is a security event.
+fn record_key(host: &Host, error: &io::Error) {
+    let text = error.to_string();
+    if text == KEY_CHANGED {
+        crate::log::event("ssh_host_key_changed", host.as_str(), "refused", &text);
+    }
 }
 
 const KEY_CHANGED: &str = "The key of this host changed. A different computer can be in its place. Make sure that the host is correct before you connect again.";
@@ -433,7 +461,8 @@ fn parse_volume(line: &str) -> Option<Volume> {
 }
 
 pub fn scan(host: &Host, root: &Path, progress: &Progress) -> io::Result<Tree> {
-    record("ssh_scan", host, root, scan_with(ssh(host, None), root, progress))
+    // The interface records the result of each scan.
+    scan_with(ssh(host, None), root, progress).inspect_err(|e| record_key(host, e))
 }
 
 fn scan_with(command: Command, root: &Path, progress: &Progress) -> io::Result<Tree> {
@@ -727,7 +756,7 @@ mod tests {
         let (progress, long) = (Progress::default(), Duration::MAX);
         let text = |r: io::Result<String>| r.unwrap_err().to_string();
         assert!(text(run("head -c 99999999 /dev/zero", &progress, long)).contains("not valid"));
-        assert!(text(run("echo 'RonusDisk start'", &progress, long)).contains("before the end"));
+        assert!(text(run("echo 'Diskobra start'", &progress, long)).contains("before the end"));
         assert!(text(run("echo 'Host key verification failed.' >&2", &progress, long)).contains("in Terminal"));
         let start = Instant::now();
         assert!(text(run("sleep 60 & sleep 60", &progress, Duration::from_millis(100))).contains("did not answer"));
@@ -787,6 +816,17 @@ mod tests {
                 .to_string()
                 .contains("permission")
         );
+        // Go makes directories that the owner cannot write. A link in them must not change the mode of its target.
+        let outside = t.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        t.file("locked/with 'quote'/x", "x");
+        std::os::unix::fs::symlink(&outside, t.0.join("locked/link")).unwrap();
+        for path in ["locked/with 'quote'", "locked", "outside"] {
+            fs::set_permissions(t.0.join(path), fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_with(command(), &t.0, &item(&t.0.join("locked"))).unwrap();
+        assert!(!t.0.join("locked").exists());
+        assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555);
         // The link goes away, not the directory.
         remove_with(command(), &t.0, &item(&t.0.join("link"))).unwrap();
         assert!(t.0.join("data/dir").exists());
@@ -890,6 +930,39 @@ mod tests {
         assert!(fs::read_to_string(&record).unwrap().contains("-- ./a"));
     }
 
+    /// On a Mac, `mount` does not show the prefix of the data volume.
+    #[test]
+    fn protects_volumes_and_homes_below_the_data_volume() {
+        let t = Temp::new("data");
+        let record = t.0.join("record");
+        let programs = [
+            ("rm", format!("#!/bin/sh\necho \"$@\" >> '{}'\n", record.display())),
+            ("mount", format!("#!/bin/sh\necho 'a on / (apfs)'\necho 'b on {}/dir/mnt (apfs)'\n", t.0.display())),
+        ];
+        for (name, text) in programs {
+            let path = t.file(&format!("bin/{name}"), &text);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        t.file("dir/mnt/x", "x");
+        t.file("free", "x");
+        t.file("home/.ssh/config", "x");
+        t.file("home/a", "x");
+        let data = Path::new("/System/Volumes/Data");
+        let remove = |path: &str| {
+            let mut command = t.shell();
+            command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
+            remove_with(command, data, &item(&data.join(t.0.strip_prefix("/").unwrap()).join(path))).unwrap_err()
+        };
+        assert_eq!(remove("dir").to_string(), VOLUME);
+        assert_eq!(remove("dir/mnt").to_string(), VOLUME);
+        for path in ["home", "home/.ssh", "home/.ssh/config"] {
+            assert_eq!(remove(path).to_string(), PROTECTED, "{path}");
+        }
+        assert!(!record.exists());
+        assert!(remove("free").to_string().contains("did not remove"));
+        assert!(record.exists());
+    }
+
     struct Server(Child);
 
     impl Drop for Server {
@@ -947,6 +1020,9 @@ mod tests {
         exercise(&t, &|| ssh(&host, Some(&good)));
         let error = |config: PathBuf| volumes_with(ssh(&host, Some(&config))).unwrap_err().to_string();
         assert!(error(config("unknown", "user", "missing")).contains("key of this host is not known"));
+        let text = fs::read_to_string(t.0.join("unknown")).unwrap();
+        let open = t.file("open", &(text + "StrictHostKeyChecking no\nNoHostAuthenticationForLocalhost yes\n"));
+        assert!(error(open).contains("key of this host is not known"));
         assert!(error(config("denied", "other", "known")).contains("did not accept an SSH key"));
         let other = fs::read_to_string(t.0.join("other.pub")).unwrap();
         t.file("changed", &format!("[127.0.0.1]:{port} {other}"));
@@ -1033,6 +1109,17 @@ mod tests {
             })
             .unwrap();
             assert_eq!(lines, [b"ok"]);
+
+            // `root` can write everywhere, so a different user removes a directory that its owner cannot write.
+            let setup = b"mkdir -p /srv/user/ro/sub; echo x > /srv/user/ro/sub/x; chown -R 65534 /srv/user; chmod 555 /srv/user/ro /srv/user/ro/sub";
+            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
+            let user = || {
+                let mut command = Command::new("docker");
+                command.args(["exec", "-i", "-u", "65534", &name, "sh", "-s"]);
+                command
+            };
+            let tree = scan_with(user(), Path::new("/srv"), &Progress::default()).unwrap();
+            remove_with(user(), Path::new("/srv"), &tree.item(tree.find(Path::new("/srv/user/ro")).unwrap())).unwrap();
         }
     }
 }

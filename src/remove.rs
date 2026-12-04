@@ -282,27 +282,70 @@ fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     Ok(names)
 }
 
+/// A directory that `remove_at` has open, or a parent of it.
+struct Level {
+    name: CString,
+    id: (libc::dev_t, libc::ino_t),
+    entries: Vec<CString>,
+}
+
+/// Opens a directory of the item to remove its content.
+fn enter(parent: &OwnedFd, name: CString, stat: &libc::stat) -> io::Result<(OwnedFd, Level)> {
+    let dir = open_at(parent.as_raw_fd(), &name, libc::O_NOFOLLOW)?;
+    let id = (stat.st_dev, stat.st_ino);
+    let opened = stat_at(&dir, c".")?;
+    if (opened.st_dev, opened.st_ino) != id {
+        return Err(refused(CHANGED));
+    }
+    if opened.st_mode & libc::S_IWUSR == 0 {
+        // Go makes such directories. If this fails, the removal of the first entry gives the error.
+        // SAFETY: `fchmod` has no memory conditions.
+        unsafe { libc::fchmod(dir.as_raw_fd(), (opened.st_mode & 0o7777) | libc::S_IWUSR) };
+    }
+    let entries = names(&dir)?;
+    Ok((dir, Level { name, id, entries }))
+}
+
 /// Removes an entry of an open directory and all its content. It does not follow links and does not enter a volume.
+/// It has only the current directory open and does not call itself, so the depth has no limit.
 /// The system has no removal by inode: a file that another process replaces after the last check is not safe.
 fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()> {
-    let mut flags = 0;
-    if is_dir(stat) {
-        flags = libc::AT_REMOVEDIR;
-        let dir = open_at(parent.as_raw_fd(), name, libc::O_NOFOLLOW)?;
-        let opened = stat_at(&dir, c".")?;
-        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
-            return Err(refused(CHANGED));
-        }
-        for name in names(&dir)? {
-            let entry = stat_at(&dir, &name)?;
-            if entry.st_dev != stat.st_dev {
+    let unlink = |dir: &OwnedFd, name: &CStr, flags| {
+        // SAFETY: `name` ends with a zero.
+        check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+    };
+    if !is_dir(stat) {
+        return unlink(parent, name, 0);
+    }
+    let (mut dir, top) = enter(parent, name.into(), stat)?;
+    let mut levels = vec![top];
+    while let Some(level) = levels.last_mut() {
+        if let Some(entry) = level.entries.pop() {
+            let found = stat_at(&dir, &entry)?;
+            if found.st_dev != stat.st_dev {
                 return Err(refused(VOLUME));
             }
-            remove_at(&dir, &name, &entry)?;
+            if is_dir(&found) {
+                let (inner, level) = enter(&dir, entry, &found)?;
+                dir = inner;
+                levels.push(level);
+            } else {
+                unlink(&dir, &entry, 0)?;
+            }
+        } else if let [.., above, empty] = levels.as_slice() {
+            dir = open_at(dir.as_raw_fd(), c"..", libc::O_SEARCH)?;
+            let opened = stat_at(&dir, c".")?;
+            // Another process can move the directory to a different place.
+            if (opened.st_dev, opened.st_ino) != above.id {
+                return Err(refused(CHANGED));
+            }
+            unlink(&dir, &empty.name, libc::AT_REMOVEDIR)?;
+            levels.pop();
+        } else {
+            break;
         }
     }
-    // SAFETY: `name` ends with a zero.
-    check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+    unlink(parent, name, libc::AT_REMOVEDIR)
 }
 
 /// Tells if the item is still as the scan found it.
@@ -361,7 +404,7 @@ fn move_to_trash(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
     /// A directory below $TMPDIR with a home directory. `drop` removes it.
@@ -369,7 +412,7 @@ mod tests {
 
     impl Temp {
         fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!("ronus-remove-{name}-{}", std::process::id()));
+            let path = env::temp_dir().join(format!("diskobra-remove-{name}-{}", std::process::id()));
             fs::create_dir_all(path.join("home")).unwrap();
             Self(path.canonicalize().unwrap())
         }
@@ -566,6 +609,41 @@ mod tests {
         assert!(remove_with_home(&root, &t.item(&root), Removal::Permanent, &home).is_err());
     }
 
+    #[test]
+    fn removes_directories_that_the_owner_cannot_write() {
+        let t = Temp::new("locked");
+        t.file("home/.Trash/mod/sub/x");
+        let outside = t.dir("outside");
+        symlink(&outside, t.0.join("home/.Trash/mod/link")).unwrap();
+        let locked = fs::Permissions::from_mode(0o555);
+        for path in ["home/.Trash/mod/sub", "home/.Trash/mod", "outside"] {
+            fs::set_permissions(t.0.join(path), locked.clone()).unwrap();
+        }
+        t.remove(&t.0.join("home/.Trash/mod"), Removal::Permanent).unwrap();
+        assert!(!t.0.join("home/.Trash/mod").exists());
+        assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555);
+    }
+
+    #[test]
+    fn removes_a_very_deep_directory() {
+        let t = Temp::new("deep");
+        let top = t.dir("home/.Trash/deep");
+        let mut dir = open_at(libc::AT_FDCWD, &CString::new(top.as_os_str().as_bytes()).unwrap(), 0).unwrap();
+        // The kernel needs much more time for each level when the path is longer.
+        for _ in 0..1_000 {
+            // SAFETY: the name ends with a zero.
+            check(unsafe { libc::mkdirat(dir.as_raw_fd(), c"d".as_ptr(), 0o700) }).unwrap();
+            dir = open_at(dir.as_raw_fd(), c"d", 0).unwrap();
+        }
+        drop(dir);
+        let remove = || t.remove(&top, Removal::Permanent).unwrap();
+        // A recursive removal needs more than this stack.
+        std::thread::scope(|s| {
+            std::thread::Builder::new().stack_size(128 << 10).spawn_scoped(s, remove).unwrap();
+        });
+        assert!(!top.exists());
+    }
+
     /// The inodes of the scan must be the inodes of the removal on each file system.
     #[test]
     #[ignore = "slow: it makes and mounts disk images"]
@@ -580,7 +658,7 @@ mod tests {
                 hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
                 Image(mount.clone())
             };
-            hdiutil(&["create", "-quiet", "-size", "60m", "-fs", system, "-volname", "RonusTest"], &image);
+            hdiutil(&["create", "-quiet", "-size", "60m", "-fs", system, "-volname", "DiskTest"], &image);
             let disk = attach();
             let file = t.file("mount/dir/file");
             fs::write(mount.join("dir/empty"), "").unwrap();
@@ -616,15 +694,15 @@ mod tests {
         let hdiutil = |args: &[&str], path: &Path| {
             assert!(Command::new("/usr/bin/hdiutil").args(args).arg(path).status().unwrap().success());
         };
-        hdiutil(&["create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "RonusTest"], &image);
+        hdiutil(&["create", "-quiet", "-size", "20m", "-fs", "APFS", "-volname", "DiskTest"], &image);
         hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
         let _detach = Image(mount.clone());
         let home = t.home();
 
         assert!(!t.allows(&mount) && !t.allows(&t.0.join("disks")) && !t.allows(&mount.join(".Trashes")));
         let kept = t.file("disks/mount/kept/inside");
-        let file = t.file("disks/mount/ronus-test-file");
-        let link = mount.join("ronus-test-link");
+        let file = t.file("disks/mount/diskobra-test-file");
+        let link = mount.join("diskobra-test-link");
         symlink(mount.join("kept"), &link).unwrap();
         for path in [&file, &link] {
             assert_eq!(removal_of(path, &home).unwrap(), Removal::Trash);
@@ -635,9 +713,9 @@ mod tests {
 
         // SAFETY: `getuid` has no conditions.
         let trash = mount.join(".Trashes").join(unsafe { libc::getuid() }.to_string());
-        assert!(fs::symlink_metadata(trash.join("ronus-test-link")).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(trash.join("diskobra-test-link")).unwrap().is_symlink());
         assert!(!t.allows(&trash));
-        let trashed = trash.join("ronus-test-file");
+        let trashed = trash.join("diskobra-test-file");
         assert!(t.remove(&trashed, Removal::Trash).is_err());
         t.remove(&trashed, Removal::Permanent).unwrap();
         assert!(!trashed.exists());

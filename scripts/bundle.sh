@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build dist/RonusDisk.app and dist/RonusDisk-<version>.dmg.
+# Build dist/Diskobra.app and dist/Diskobra-<version>.dmg.
 # Usage: scripts/bundle.sh [target triple ...]   (default: this Mac; two targets make a universal app)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -9,7 +9,7 @@ out=${CARGO_TARGET_DIR:-target}
 icon=${ICON:-assets/icon.png}
 id=$(cargo pkgid --locked)
 version=${id##*[#@]}
-app=dist/RonusDisk.app
+app=dist/Diskobra.app
 res=$app/Contents/Resources
 MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw assets/Info.plist)
 export MACOSX_DEPLOYMENT_TARGET
@@ -18,13 +18,13 @@ flags=() filters=() bins=()
 for t in "$@"; do
   flags+=(--target "$t")
   filters+=(--filter-platform "$t")
-  bins+=("$out/$t/release/ronus-disk")
+  bins+=("$out/$t/release/diskobra")
 done
-cargo build --release --locked --bin ronus-disk "${flags[@]}"
+cargo build --release --locked --bin diskobra "${flags[@]}"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$res"
-lipo -create "${bins[@]}" -output "$app/Contents/MacOS/ronus-disk"
+lipo -create "${bins[@]}" -output "$app/Contents/MacOS/diskobra"
 cp assets/Info.plist "$app/Contents/Info.plist"
 for key in CFBundleShortVersionString CFBundleVersion; do
   plutil -insert "$key" -string "$version" "$app/Contents/Info.plist"
@@ -38,7 +38,7 @@ for s in 16 32 128 256 512; do
   sips -z $s $s "$icon" --out "$work/icon.iconset/icon_${s}x$s.png" >/dev/null
   sips -z $((s * 2)) $((s * 2)) "$icon" --out "$work/icon.iconset/icon_${s}x$s@2x.png" >/dev/null
 done
-iconutil -c icns "$work/icon.iconset" -o "$res/RonusDisk.icns"
+iconutil -c icns "$work/icon.iconset" -o "$res/Diskobra.icns"
 
 # License texts. Some crates do not contain their text: scripts/licenses/ has it, by repository name.
 cp LICENSE "$res/LICENSE.txt"
@@ -67,5 +67,5 @@ codesign --verify --strict "$app"
 mkdir "$work/dmg"
 cp -R "$app" "$work/dmg/"
 ln -s /Applications "$work/dmg/Applications"
-hdiutil create -quiet -ov -volname RonusDisk -srcfolder "$work/dmg" -format UDZO "dist/RonusDisk-$version.dmg"
-echo "dist/RonusDisk-$version.dmg"
+hdiutil create -quiet -ov -volname Diskobra -srcfolder "$work/dmg" -format UDZO "dist/Diskobra-$version.dmg"
+echo "dist/Diskobra-$version.dmg"

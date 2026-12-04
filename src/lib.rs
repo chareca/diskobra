@@ -1,9 +1,10 @@
-//! The engine of RonusDisk. It has no user interface code.
+//! The engine of Diskobra. It has no user interface code.
 
 pub mod apps;
 pub mod cleanup;
 pub mod duplicates;
 pub mod i18n;
+pub mod icon;
 pub mod log;
 pub mod remote;
 pub mod remove;

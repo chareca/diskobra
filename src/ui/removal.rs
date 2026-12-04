@@ -1,12 +1,13 @@
 //! The removal of the selected items: confirmation, work and result.
 
+use super::results::show_in_finder;
 use super::theme;
 use super::{Engine, Task, failure, text};
 use eframe::egui::*;
-use ronus::i18n::t;
-use ronus::remove::Removal;
-use ronus::{NodeId, Source, Tree};
-use std::collections::HashMap;
+use engine::i18n::t;
+use engine::remove::Removal;
+use engine::{NodeId, Source, Tree};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,11 +15,13 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub struct Item {
     pub node: NodeId,
-    found: ronus::Item,
+    found: engine::Item,
     pub bytes: u64,
     kind: Removal,
     /// For a duplicate file: the copies that stay.
     copies: Option<Copies>,
+    /// Why the user can need this item, or an item in it.
+    risks: Vec<String>,
     status: AtomicU8,
 }
 
@@ -26,7 +29,7 @@ const WAITING: u8 = 0;
 const REMOVED: u8 = 1;
 const FAILED: u8 = 2;
 
-pub type Copies = Arc<Vec<ronus::Item>>;
+pub type Copies = Arc<Vec<engine::Item>>;
 
 #[derive(Default)]
 pub enum State {
@@ -108,18 +111,22 @@ impl State {
         tree: &Tree,
         nodes: &[NodeId],
         copies: &HashMap<NodeId, Copies>,
+        risks: &HashMap<NodeId, BTreeSet<&str>>,
     ) -> Self {
-        let items: Vec<_> = nodes.iter().map(|&n| (n, tree.item(n), tree.size(n), copies.get(&n).cloned())).collect();
+        let risks = |n| risks.get(&n).into_iter().flatten().map(text::safe).collect::<Vec<_>>();
+        let items: Vec<_> =
+            nodes.iter().map(|&n| (n, tree.item(n), tree.size(n), copies.get(&n).cloned(), risks(n))).collect();
         let (removal, source) = (engine.removal, source.clone());
         Self::Check(Task::start(ctx, move |_| {
             items
                 .into_iter()
-                .map(|(node, found, bytes, copies)| Item {
+                .map(|(node, found, bytes, copies, risks)| Item {
                     node,
                     kind: removal(&source, &found.path),
                     found,
                     bytes,
                     copies,
+                    risks,
                     status: AtomicU8::new(WAITING),
                 })
                 .collect()
@@ -142,8 +149,8 @@ impl State {
                 let result = if safe {
                     remove(&source, &item.found, item.kind)
                 } else {
-                    let reason = "RonusDisk did not find an unchanged copy of this file. Thus it kept this copy.";
-                    ronus::log::event("remove_duplicate", &item.found.path.to_string_lossy(), "refused", reason);
+                    let reason = "Diskobra did not find an unchanged copy of this file. Thus it kept this copy.";
+                    engine::log::event("remove_duplicate", &item.found.path.to_string_lossy(), "refused", reason);
                     Err(io::Error::other(reason))
                 };
                 item.status.store(if result.is_ok() { REMOVED } else { FAILED }, Relaxed);
@@ -199,8 +206,11 @@ fn items_text(n: usize, bytes: u64) -> String {
     text.replace("{n}", &text::count(n as u64)).replace("{size}", &text::size(bytes))
 }
 
+/// Draws the icon of an app. The result is false if the item is not an app.
+type Paint<'a> = &'a dyn Fn(&Ui, NodeId, Pos2, f32) -> bool;
+
 /// The items of one type of removal. The result is their number.
-fn part(ui: &mut Ui, items: &[Item], kind: Removal, title: &str, note: &str) -> usize {
+fn part(ui: &mut Ui, items: &[Item], kind: Removal, title: &str, note: &str, icon: Paint) -> usize {
     let part: Vec<_> = items.iter().filter(|i| i.kind == kind).collect();
     if part.is_empty() {
         return 0;
@@ -212,28 +222,34 @@ fn part(ui: &mut Ui, items: &[Item], kind: Removal, title: &str, note: &str) -> 
     theme::weak(ui, note);
     Frame::new().stroke(Stroke::new(1.0, p.line)).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
-        let height = ui.text_style_height(&TextStyle::Small);
+        let height = ui.text_style_height(&TextStyle::Small).max(18.0);
         let area = ScrollArea::vertical().id_salt(title).max_height(128.0).auto_shrink([false, true]);
         area.show_rows(ui, height, part.len(), |ui, range| {
             for item in &part[range] {
                 let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
                 let path = text::safe(&item.found.path);
                 row.widget_info(|| {
-                    WidgetInfo::labeled(Role::Label, true, format!("{path}, {}", text::size(item.bytes)))
+                    let mark = if item.risks.is_empty() { "" } else { t("Risky") };
+                    WidgetInfo::labeled(Role::Label, true, format!("{path}, {} {mark}", text::size(item.bytes)))
                 });
                 let size = theme::line(ui, &text::size(item.bytes), TextStyle::Small, p.weak, 90.0);
                 // The name is first, because the end of a long path is not visible.
-                let width = rect.width() - size.size().x - 12.0;
+                let left = if icon(ui, item.node, rect.left_center() + vec2(9.0, 0.0), 18.0) { 24.0 } else { 0.0 };
+                let mut end = rect.right() - size.size().x - 12.0;
+                if !item.risks.is_empty() {
+                    end = theme::risky(ui, pos2(end, rect.top())) - 8.0;
+                }
+                let width = end - rect.left() - left;
                 let name = text::safe(item.found.path.file_name().unwrap_or(item.found.path.as_os_str()));
                 let name = theme::line(ui, &name, TextStyle::Small, p.text, width);
                 let rest = width - name.size().x - 8.0;
                 ui.painter().galley(pos2(rect.right() - size.size().x, rect.top()), size, p.weak);
                 if let Some(parent) = item.found.path.parent().filter(|_| rest > 40.0) {
                     let parent = theme::line(ui, &text::safe(parent), TextStyle::Small, p.weak, rest);
-                    ui.painter().galley(pos2(rect.left() + name.size().x + 8.0, rect.top()), parent, p.weak);
+                    ui.painter().galley(pos2(rect.left() + left + name.size().x + 8.0, rect.top()), parent, p.weak);
                 }
-                ui.painter().galley(rect.min, name, p.text);
-                row.on_hover_text(path);
+                ui.painter().galley(rect.min + vec2(left, 0.0), name, p.text);
+                row.on_hover_text([path].iter().chain(&item.risks).cloned().collect::<Vec<_>>().join("\n"));
             }
         });
     });
@@ -246,6 +262,7 @@ fn dialog<R>(ctx: &Context, dark: u8, content: impl FnOnce(&mut Ui) -> R) -> (R,
         ctx,
         |ui| {
             ui.set_width((ctx.content_rect().width() - 90.0).min(520.0));
+            ui.set_max_height(ctx.content_rect().height() - 90.0);
             let area = ScrollArea::vertical().id_salt("dialog").max_height(ctx.content_rect().height() - 90.0);
             // The margin is for the focus rings.
             area.content_margin(4).show(ui, content).inner
@@ -255,7 +272,14 @@ fn dialog<R>(ctx: &Context, dark: u8, content: impl FnOnce(&mut Ui) -> R) -> (R,
     (modal.inner, close)
 }
 
-pub fn confirm(ctx: &Context, items: &[Item], last_copies: usize, accepted: &mut bool, shown: &mut bool) -> Answer {
+pub fn confirm(
+    ctx: &Context,
+    items: &[Item],
+    last_copies: usize,
+    accepted: &mut bool,
+    shown: &mut bool,
+    icon: Paint,
+) -> Answer {
     let (answer, close) = dialog(ctx, 150, |ui| {
         let bytes = items.iter().map(|i| i.bytes).sum();
         let title = if items.len() == 1 { t("Remove 1 item, {size}?") } else { t("Remove {n} items, {size}?") };
@@ -266,9 +290,31 @@ pub fn confirm(ctx: &Context, items: &[Item], last_copies: usize, accepted: &mut
             Removal::Trash,
             t("Move to Trash"),
             t("The items use the same space until you empty the Trash."),
+            icon,
         );
-        let permanent =
-            part(ui, items, Removal::Permanent, t("Delete permanently"), t("These items do not go to the Trash."));
+        let permanent = part(
+            ui,
+            items,
+            Removal::Permanent,
+            t("Delete permanently"),
+            t("The removal is immediate, without the Trash."),
+            icon,
+        );
+        let mut risks: BTreeMap<&str, Vec<&Item>> = BTreeMap::new();
+        for item in items {
+            item.risks.iter().for_each(|reason| risks.entry(reason).or_default().push(item));
+        }
+        for (reason, items) in risks {
+            // The reason is visible, not only below the pointer.
+            let name = text::safe(items[0].found.path.file_name().unwrap_or_default());
+            let text = match items.len() {
+                1 => t("Risky: {name}. {reason}"),
+                2 => t("Risky: {name} and 1 more. {reason}"),
+                _ => t("Risky: {name} and {n} more. {reason}"),
+            };
+            let text = text.replace("{n}", &text::count(items.len() as u64 - 1)).replace("{reason}", reason);
+            ui.add(Label::new(RichText::new(text.replace("{name}", &name)).small()).wrap());
+        }
         if last_copies > 0 {
             ui.add_space(4.0);
             let text = if last_copies == 1 {
@@ -317,7 +363,7 @@ pub fn confirm(ctx: &Context, items: &[Item], last_copies: usize, accepted: &mut
     if close { Answer::Close } else { answer }
 }
 
-pub fn report(ctx: &Context, state: &State) -> Answer {
+pub fn report(ctx: &Context, state: &State, local: bool) -> Answer {
     let State::Report { removed, bytes, trashed, stopped, errors } = state else { return Answer::Nothing };
     let (answer, close) = dialog(ctx, 70, |ui| {
         let p = theme::palette(ui);
@@ -344,11 +390,29 @@ pub fn report(ctx: &Context, state: &State) -> Answer {
                 t("{n} items were not removed, or not completely:")
             };
             ui.label(RichText::new(text.replace("{n}", &text::count(errors.len() as u64))).color(p.accent));
+            if local {
+                let text = t(
+                    "These items stay on this Mac. If an administrator must remove one, do it in Finder: it can ask for the password.",
+                );
+                ui.add(Label::new(text).wrap());
+            }
             ScrollArea::vertical().id_salt("errors").max_height(180.0).show(ui, |ui| {
                 // The first errors are sufficient to find the cause. The log has all of them.
                 for (path, error) in errors.iter().take(200) {
                     ui.add(Label::new(text::safe(path)).wrap());
                     theme::weak(ui, error);
+                    if local {
+                        let name = text::safe(path.file_name().unwrap_or_default());
+                        let label = t("Show {name} in Finder").replace("{name}", &name);
+                        let button = theme::link(ui, t("Show in Finder"));
+                        button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+                        if button.clicked() {
+                            show_in_finder(path);
+                        }
+                    }
+                }
+                if errors.len() > 200 {
+                    ui.label(t("The log has {n} more items.").replace("{n}", &text::count(errors.len() as u64 - 200)));
                 }
             });
         }

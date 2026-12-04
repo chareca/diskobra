@@ -1,4 +1,4 @@
-//! A local JSON Lines log of the actions: `~/Library/Logs/RonusDisk/ronus-disk.jsonl`.
+//! A local JSON Lines log of the actions: `~/Library/Logs/Diskobra/diskobra.jsonl`.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -13,15 +13,15 @@ pub static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const MAX_BYTES: u64 = 5_000_000;
 
-/// Records one event. `reason` is the cause of the result, or an empty text. The level is `info` for the result `ok`,
-/// and `error` for all other results.
+/// Records one event. `reason` is the cause of the result, or an empty text. The function `level` selects
+/// the level from the result.
 pub fn event(event: &str, target: &str, result: &str, reason: &str) {
-    let default = || std::env::home_dir().filter(|_| !cfg!(test)).map(|h| h.join("Library/Logs/RonusDisk"));
+    let default = || std::env::home_dir().filter(|_| !cfg!(test)).map(|h| h.join("Library/Logs/Diskobra"));
     let Some(dir) = DIR.get().cloned().or_else(default) else { return };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let level = if result == "ok" { "info" } else { "error" };
     let mut line = format!("{{\"timestamp\":\"{}\"", utc(now.as_secs() as i64, now.subsec_millis()));
-    for (key, value) in [("level", level), ("event", event), ("target", target), ("result", result), ("reason", reason)]
+    for (key, value) in
+        [("level", level(result)), ("event", event), ("target", target), ("result", result), ("reason", reason)]
     {
         line += &format!(",\"{key}\":\"{}\"", escape(value));
     }
@@ -30,13 +30,17 @@ pub fn event(event: &str, target: &str, result: &str, reason: &str) {
     _ = append(&dir, &line, MAX_BYTES);
 }
 
+fn level(result: &str) -> &'static str {
+    if matches!(result, "ok" | "stopped" | "canceled") { "info" } else { "error" }
+}
+
 fn append(dir: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let path = dir.join("ronus-disk.jsonl");
+    let path = dir.join("diskobra.jsonl");
     if fs::symlink_metadata(&path).is_ok_and(|m| m.len() >= max_bytes) {
-        fs::rename(&path, dir.join("ronus-disk.old.jsonl"))?;
+        fs::rename(&path, dir.join("diskobra.old.jsonl"))?;
     }
     let mut options = OpenOptions::new();
     options.append(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
@@ -81,14 +85,20 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_of_the_user_is_not_an_error() {
+        assert_eq!(["ok", "stopped", "canceled"].map(level), ["info"; 3]);
+        assert_eq!(["refused", "error", ""].map(level), ["error"; 3]);
+    }
+
+    #[test]
     fn appends_rotates_and_is_private() {
         let dir = std::env::temp_dir().join(format!("ronus-log-{}", std::process::id()));
         _ = fs::remove_dir_all(&dir);
         for line in ["one\n", "two\n", "three\n"] {
             append(&dir, line, 8).unwrap();
         }
-        assert_eq!(fs::read_to_string(dir.join("ronus-disk.old.jsonl")).unwrap(), "one\ntwo\n");
-        let path = dir.join("ronus-disk.jsonl");
+        assert_eq!(fs::read_to_string(dir.join("diskobra.old.jsonl")).unwrap(), "one\ntwo\n");
+        let path = dir.join("diskobra.jsonl");
         assert_eq!(fs::read_to_string(&path).unwrap(), "three\n");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         fs::remove_dir_all(&dir).unwrap();

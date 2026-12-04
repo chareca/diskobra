@@ -1,13 +1,13 @@
-//! `RONUS_SCAN=<directory> cargo test --release --test scan_speed -- --ignored --nocapture`
+//! `DISKOBRA_SCAN=<directory> cargo test --release --test scan_speed -- --ignored --nocapture`
 
-use ronus::{Progress, Tree, scan};
+use engine::{Progress, Tree, scan};
 use std::path::PathBuf;
 use std::time::Instant;
 
 #[test]
 #[ignore = "a measurement, not a check"]
 fn speed() {
-    let root = PathBuf::from(std::env::var_os("RONUS_SCAN").expect("RONUS_SCAN is the directory to scan"));
+    let root = PathBuf::from(std::env::var_os("DISKOBRA_SCAN").expect("DISKOBRA_SCAN is the directory to scan"));
     for _ in 0..5 {
         let (start, progress) = (Instant::now(), Progress::default());
         let tree = scan::scan(&root, &progress).unwrap();

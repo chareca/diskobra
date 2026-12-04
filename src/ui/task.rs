@@ -1,7 +1,7 @@
 //! Work on a thread, so that the interface never waits.
 
 use eframe::egui::Context;
-use ronus::Progress;
+use engine::Progress;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};

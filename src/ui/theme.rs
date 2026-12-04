@@ -3,6 +3,7 @@
 use super::pixels::{self, Leds};
 use super::wave;
 use eframe::egui::*;
+use engine::i18n::t;
 
 pub struct Palette {
     pub back: Color32,
@@ -228,10 +229,10 @@ pub fn line(ui: &Ui, text: &str, style: TextStyle, color: Color32, width: f32) -
 
 /// The product name in cells.
 pub fn wordmark(ui: &mut Ui) {
-    let (cells, width) = pixels::lettering("RONUSDISK");
+    let (cells, width) = pixels::lettering("DISKOBRA");
     let size = vec2(width as f32, 7.0) * 3.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "RonusDisk"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Diskobra"));
     let color = palette(ui).text;
     let px = 1.0 / ui.pixels_per_point();
     for (x, y) in cells {
@@ -257,15 +258,49 @@ pub fn gauge(ui: &Ui, rect: Rect, used: f32) {
     ui.painter().add(mesh);
 }
 
-/// The sign of an item in the list: cells with its color on the ribbon.
-pub fn swatch(ui: &Ui, rect: Rect, selected: bool, color: Color32) {
+/// The sign of an item in the list: cells with its color on the ribbon. An open folder has the colors of its content.
+/// `socket`: the middle is dark, because an icon is on it.
+pub fn swatch(ui: &Ui, rect: Rect, selected: bool, colors: &[Color32], socket: bool) {
     let leds = Leds::new(rect, 5.0, ui.pixels_per_point());
     let mut mesh = Mesh::default();
     for x in 0..leds.cols {
         for y in 0..leds.rows {
+            let border = x == 0 || y == 0 || x + 1 == leds.cols || y + 1 == leds.rows;
+            let color = colors[(y * leds.cols + x) % colors.len()];
+            let color = match (socket, border) {
+                (true, false) => color.lerp_to_gamma(pixels::BLACK, 0.62),
+                (true, true) | (false, false) => pixels::neon(color, 3),
+                (false, true) => color,
+            };
             leds.color_cell(&mut mesh, (x, y), if selected { 0.5 } else { 1.0 }, color);
         }
     }
+    if socket && !selected {
+        // A small light of the color.
+        let light = epaint::Shadow { offset: [0, 0], blur: 7, spread: 0, color: colors[0].gamma_multiply(0.5) };
+        ui.painter().add(light.as_shape(rect, 1));
+    }
     ui.painter().rect_filled(rect, 0, pixels::BLACK);
     ui.painter().add(mesh);
+}
+
+/// The mark of an item that another app can need, with its right side at `right`. The result is its left side.
+pub fn risky(ui: &Ui, right: Pos2) -> f32 {
+    const SIGN: [&str; 8] =
+        ["....#....", "...###...", "...#.#...", "..##.##..", "..##.##..", ".#######.", ".###.###.", "#########"];
+    let p = palette(ui);
+    let px = 1.0 / ui.pixels_per_point();
+    let side = (1.4 / px).round().max(1.0) * px;
+    let text = line(ui, t("Risky"), TextStyle::Small, p.weak, 120.0);
+    let x = right.x - text.size().x;
+    let corner = pos2(x - 5.0 - 9.0 * side, right.y + (text.size().y - 8.0 * side) / 2.0);
+    let corner = ((corner.to_vec2() / px).round() * px).to_pos2();
+    ui.painter().galley(pos2(x, right.y), text, p.weak);
+    for (y, row) in SIGN.iter().enumerate() {
+        for (x, _) in row.bytes().enumerate().filter(|(_, key)| *key == b'#') {
+            let min = corner + vec2(x as f32, y as f32) * side;
+            ui.painter().rect_filled(Rect::from_min_size(min, Vec2::splat(side)), 0, p.accent);
+        }
+    }
+    corner.x
 }

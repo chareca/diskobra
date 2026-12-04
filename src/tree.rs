@@ -87,6 +87,9 @@ impl Tree {
 
     /// Adds the sizes to the parents and puts the largest children first.
     pub fn finish(&mut self) {
+        // A growing list can keep twice the memory that it needs.
+        self.nodes.shrink_to_fit();
+        self.names.shrink_to_fit();
         // A parent always has a lower ID than its children.
         for id in (1..self.nodes.len()).rev() {
             let (size, files, parent) = {

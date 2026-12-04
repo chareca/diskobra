@@ -773,6 +773,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "diskobra"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "eframe",
+ "egui_kittest",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "plist",
+ "rayon",
+ "trash",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2651,20 +2667,6 @@ dependencies = [
  "serde_derive",
  "typeid",
  "unicode-ident",
-]
-
-[[package]]
-name = "ronus-disk"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "eframe",
- "egui_kittest",
- "libc",
- "objc2-foundation 0.3.2",
- "plist",
- "rayon",
- "trash",
 ]
 
 [[package]]

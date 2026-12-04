@@ -1,16 +1,20 @@
 //! The views of a scan. All of them have the same structure: a ribbon, and a list with the same items.
 
-use super::display::{Look, Motion, Ribbon, Snake, caption};
+use super::display::{Canvas, FAST, Look, Motion, Ribbon, Snake, caption};
+use super::icons::{self, Icons};
 use super::removal::{self, Answer, State};
 use super::selection::Selection;
+use super::skin::Skin;
 use super::task::Lazy;
 use super::theme::{self, Check};
 use super::wave::Wave;
 use super::{Action, Engine, InstalledApp, Target, Task, pixels, text};
 use eframe::egui::{self, *};
-use ronus::i18n::t;
-use ronus::{Group, NodeId, Source, Tree};
-use std::collections::{HashMap, HashSet};
+use engine::i18n::t;
+use engine::{Group, NodeId, Source, Tree};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -60,6 +64,17 @@ enum Row {
     Doubtful,
     Title(usize),
     Item(usize, NodeId),
+    /// The items of an open folder that have no color: their number and their size.
+    Small(NodeId, u32, u64),
+    /// The items without content. They are below this row if the user opens it.
+    Empty(u32),
+}
+
+/// The parts of the ribbon below the pointer, and their folder if there is one.
+#[derive(Clone, PartialEq)]
+struct Hot {
+    parts: Range<usize>,
+    node: Option<NodeId>,
 }
 
 enum Event {
@@ -68,6 +83,7 @@ enum Event {
     Range(Row),
     Enter(NodeId),
     Fold(usize),
+    Empty,
     Finder(NodeId),
 }
 
@@ -75,7 +91,7 @@ enum Event {
 #[derive(Default)]
 struct Output {
     events: Vec<Event>,
-    hot: Option<usize>,
+    hot: Option<Hot>,
     /// The row with the keyboard focus.
     focus: Option<Row>,
 }
@@ -95,6 +111,8 @@ pub struct Results {
     duplicates: Lazy<Vec<Vec<NodeId>>>,
     apps: Lazy<Vec<InstalledApp>>,
     leftovers: Lazy<Vec<Group>>,
+    icons: RefCell<Icons>,
+    motion: Motion,
     removal: State,
     notice: Option<String>,
 
@@ -104,13 +122,19 @@ pub struct Results {
     /// The blocks that the user opened or closed.
     folded: HashSet<(View, String)>,
     ribbon: Ribbon,
-    /// For each part of the ribbon: the block, and the node if the block is a plain list.
+    /// The folders that have almost all the content of the current folder. The map also shows their content.
+    open: Vec<NodeId>,
+    /// For each part of the ribbon: the block, and the node if the block is a plain list. The items without a color are
+    /// at the end.
     parts: Vec<(usize, Option<NodeId>)>,
     selected: Vec<bool>,
-    /// The part below the pointer, in the list or on the ribbon.
-    hot: Option<usize>,
+    /// Below the pointer in the list.
+    hot: Option<Hot>,
+    /// Below the pointer on the ribbon.
     over: Option<usize>,
     reset_scroll: bool,
+    /// The list shows the items without content.
+    show_empty: bool,
     /// The last row that the user selected, for a range.
     anchor: Option<Row>,
     /// The row with the keyboard focus.
@@ -125,10 +149,9 @@ const AGES: [(&str, i64); 4] = [("Any age", 0), ("Over 6 months", 182), ("Over 1
 const LARGE_FILES: usize = 500;
 /// The time to read the free space and to show the new level, before the report.
 const LEVEL_SECONDS: f64 = 1.0;
-/// The steps of the first picture: the snake leaves, the chrome comes in, and the snake coils.
-const LEAVE: f32 = 0.32;
-const PANEL: f32 = 0.5;
-const COIL: f32 = 0.76;
+/// The times of the first picture, after the snake left: the chrome comes in, and the snake coils.
+const PANEL: f32 = 0.9;
+const COIL: f32 = 2.0;
 
 impl Results {
     pub fn new(engine: &Engine, target: Target, tree: Tree, denied: u64, view: View, snake: Snake) -> Self {
@@ -146,17 +169,21 @@ impl Results {
             duplicates: Lazy::Idle,
             apps: Lazy::Idle,
             leftovers: Lazy::Idle,
+            icons: RefCell::new(Icons::new(engine.icon)),
+            motion: Motion { still: true, now: 0.0, dt: 0.0, shimmer: 0.0, away: false, skin: Skin::default() },
             removal: State::Idle,
             notice: None,
             blocks: Vec::new(),
             rows: Vec::new(),
             folded: HashSet::new(),
             ribbon: Ribbon::default(),
+            open: Vec::new(),
             parts: Vec::new(),
             selected: Vec::new(),
             hot: None,
             over: None,
             reset_scroll: false,
+            show_empty: false,
             anchor: None,
             focus: None,
             counter: 0.0,
@@ -286,24 +313,42 @@ impl Results {
             _ => {}
         }
 
+        self.open = if self.view == View::Map { open_folders(tree, self.dir) } else { Vec::new() };
         let plain = blocks.first().is_some_and(|b| b.title.is_empty());
-        if plain {
+        let mut parts: Vec<(usize, Option<NodeId>)> = if plain {
             // A removal can change the order of a search result.
             blocks[0].nodes.sort_by_key(|&n| std::cmp::Reverse(tree.size(n)));
-        }
-        self.parts = if plain {
-            blocks[0].nodes.iter().map(|&n| (0, Some(n))).collect()
+            let mut leaves = Vec::new();
+            for &node in &blocks[0].nodes {
+                add_leaves(tree, &self.open, node, &mut leaves);
+            }
+            leaves.into_iter().map(|n| (0, Some(n))).collect()
         } else {
             let mut order: Vec<_> = (0..blocks.len()).filter(|&i| blocks[i].parent.is_none()).collect();
             order.sort_by_key(|&i| std::cmp::Reverse(blocks[i].bytes));
-            for (part, &block) in order.iter().enumerate() {
-                blocks[block].part = Some(part);
-            }
             order.into_iter().map(|b| (b, None)).collect()
         };
-        let weights: Vec<_> = self.parts.iter().map(|&(b, n)| n.map_or(blocks[b].bytes, |n| tree.size(n))).collect();
+        // The largest items have a color. They stay in the order of the list, and the others are after them.
+        let size = |&(b, n): &(usize, Option<NodeId>)| n.map_or(blocks[b].bytes, |n| tree.size(n));
+        let mut largest: Vec<_> = (0..parts.len()).filter(|&i| size(&parts[i]) > 0).collect();
+        largest.sort_by_key(|&i| std::cmp::Reverse(size(&parts[i])));
+        largest.truncate(pixels::PARTS.len());
+        largest.sort();
+        let mut colored: Vec<_> = largest.iter().map(|&i| parts[i]).collect();
+        for &i in largest.iter().rev() {
+            parts.remove(i);
+        }
+        let weights: Vec<_> = colored.iter().map(size).collect();
+        let rest = parts.iter().map(size).sum();
+        colored.append(&mut parts);
+        for (part, &(block, node)) in colored.iter().enumerate() {
+            if node.is_none() {
+                blocks[block].part = Some(part);
+            }
+        }
+        self.parts = colored;
         self.blocks = blocks;
-        self.ribbon.set(weights, grow);
+        self.ribbon.set(weights, rest, grow);
         (self.hot, self.anchor, self.focus) = (None, None, None);
         self.reset_scroll |= grow;
         self.layout();
@@ -352,9 +397,62 @@ impl Results {
         if !self.blocks[block].title.is_empty() {
             rows.push(Row::Title(block));
         }
-        if self.is_open(block) {
-            rows.extend(self.blocks[block].nodes.iter().map(|&n| Row::Item(block, n)));
+        if !self.is_open(block) {
+            return;
         }
+        let nodes = &self.blocks[block].nodes;
+        // The largest items are first.
+        let full = nodes.iter().take_while(|&&n| self.tree.size(n) > 0).count();
+        let hide = self.view == View::Map && nodes.len() - full > 1;
+        for (i, &node) in nodes.iter().enumerate() {
+            if hide && i == full {
+                rows.push(Row::Empty((nodes.len() - full) as u32));
+                if !self.show_empty {
+                    return;
+                }
+            }
+            self.add_item(rows, block, node);
+        }
+    }
+
+    /// Adds a row, and the rows of its content if the folder is open in the map.
+    fn add_item(&self, rows: &mut Vec<Row>, block: usize, node: NodeId) {
+        rows.push(Row::Item(block, node));
+        if !self.open.contains(&node) {
+            return;
+        }
+        let (mut count, mut bytes) = (0, 0);
+        for child in self.tree.children(node) {
+            if self.open.contains(&child) || self.part(child).is_some() {
+                self.add_item(rows, block, child);
+            } else {
+                count += 1;
+                bytes += self.tree.size(child);
+            }
+        }
+        if count > 0 {
+            rows.push(Row::Small(node, count, bytes));
+        }
+    }
+
+    /// The part of a node that has its own color.
+    fn part(&self, node: NodeId) -> Option<usize> {
+        self.parts[..self.ribbon.parts()].iter().position(|&(_, n)| n == Some(node))
+    }
+
+    /// The parts of a node of a plain list. All the items without a color have the same part.
+    fn node_parts(&self, node: NodeId) -> Range<usize> {
+        if !self.open.contains(&node) {
+            let part = self.part(node).unwrap_or(self.ribbon.parts());
+            return part..part + 1;
+        }
+        let inside = |part: &usize| {
+            let node_of = self.parts[*part].1;
+            std::iter::successors(node_of, |&n| self.tree.parent(n)).any(|n| n == node)
+        };
+        let mut parts = (0..self.ribbon.parts()).filter(inside);
+        let first = parts.next().unwrap_or(self.ribbon.parts());
+        first..parts.next_back().unwrap_or(first) + 1
     }
 
     /// Finds the parts of the ribbon that are fully selected.
@@ -377,17 +475,19 @@ impl Results {
     fn select(&mut self, nodes: &[NodeId], on: bool) {
         let sets = self.duplicates.ready().map_or(&[][..], |s| s);
         self.notice = self.selection.set(&self.tree, sets, nodes, on).map(|kept| {
-            t("RonusDisk keeps the last copy of {name}. It is not selected.").replace("{name}", &self.name(kept))
+            t("Diskobra keeps the last copy of {name}. It is not selected.").replace("{name}", &self.name(kept))
         });
         self.mark();
     }
 
     fn enter(&mut self, dir: NodeId) {
-        (self.view, self.dir) = (View::Map, dir);
+        (self.view, self.dir, self.show_empty) = (View::Map, dir, false);
         self.rebuild(true);
     }
 
     pub fn show(&mut self, ui: &mut Ui, motion: Motion, wave: &mut Wave) -> Option<Action> {
+        self.motion = motion;
+        self.ribbon.colors = motion.skin.parts();
         self.poll(ui.ctx());
         // A search keeps the tree, and the end of a removal must change it.
         if !self.removal.is_removing() {
@@ -398,25 +498,26 @@ impl Results {
         let all = ui.max_rect();
         let (display, side) = super::panes(all);
         let time = self.intro_time(ui, motion);
-        let rest = |start: f32, length: f32| time.map_or(0.0, |time| (1.0 - (time - start) / length).clamp(0.0, 1.0));
-        let panel = rest(LEAVE * 0.6, PANEL).powi(3);
-        // The snake starts slowly, so that it stays behind the chrome.
-        let coil = rest(LEAVE, COIL);
-        let coil = if coil > 0.5 { 1.0 - 2.0 * (1.0 - coil).powi(2) } else { 2.0 * coil * coil };
-        ui.painter().rect_filled(all, 0, pixels::BLACK);
-        let slot = ui.painter().add(Shape::Noop);
-        let text = self.show_display(ui, display, motion, coil);
+        let exit = self.intro.as_ref().map_or(0.0, |(snake, _)| snake.exit_time());
+        let rest = |start: f32, length: f32| {
+            let left = time.map_or(0.0, |time| (1.0 - (time - start) / length).clamp(0.0, 1.0));
+            left * left * (3.0 - 2.0 * left)
+        };
+        let panel = rest(exit * 0.75, PANEL);
         // While the chrome comes in, the display is as large as during the scan.
-        let back = display.union(side.with_min_x(side.right() - side.width() * panel.signum()));
-        let back = if panel > 0.0 { back } else { display };
-        wave.paint(ui, slot, back, &[text], super::BEHIND, motion);
-        if let (Some(time), Some((snake, _))) = (time.filter(|&t| t < LEAVE), &self.intro) {
-            snake.show(ui, super::snake_rect(all), motion, time);
+        let back = if panel > 0.0 { all } else { display };
+        wave.start(ui, back);
+        let mut canvas = Canvas { ui, motion, light: &mut wave.light };
+        if let (Some(time), Some((snake, _))) = (time.filter(|&t| t < exit), &mut self.intro) {
+            snake.show(&mut canvas, super::snake_rect(all), time.max(0.001));
         }
+        let text = self.show_display(&mut canvas, display, rest(exit + 0.1, COIL));
+        wave.paint(ui, back, vec![text.into()], super::BEHIND, motion);
         let shift = -panel * (side.right() - all.left());
         action = super::chrome(ui, side, shift, |ui| self.chrome(ui)).or(action);
 
-        let up = ui.input(|i| i.key_pressed(Key::Backspace) || (i.modifiers.command && i.key_pressed(Key::ArrowUp)));
+        let up = !super::has_dialog(ui)
+            && ui.input(|i| i.key_pressed(Key::Backspace) || (i.modifiers.command && i.key_pressed(Key::ArrowUp)));
         if let Some(parent) =
             self.tree.parent(self.dir).filter(|_| up && self.view == View::Map && !self.removal.is_busy())
         {
@@ -427,7 +528,7 @@ impl Results {
 
     /// The time since the end of the scan, while the first picture moves. Each click and each key ends it.
     fn intro_time(&mut self, ui: &Ui, motion: Motion) -> Option<f32> {
-        let (_, start) = self.intro.as_mut()?;
+        let (snake, start) = self.intro.as_mut()?;
         let time = (motion.now - *start.get_or_insert(motion.now)) as f32;
         let skip = ui.input(|i| {
             let act = |e: &egui::Event| {
@@ -435,11 +536,11 @@ impl Results {
             };
             i.events.iter().any(act)
         });
-        if skip || motion.still || time >= LEAVE + COIL {
+        if skip || motion.jumps() || time >= snake.exit_time() + COIL + 0.1 {
             self.intro = None;
             return None;
         }
-        ui.ctx().request_repaint();
+        motion.animate(ui.ctx(), FAST);
         Some(time)
     }
 
@@ -466,37 +567,37 @@ impl Results {
     }
 
     /// Draws the ribbon and its text. The result is the place of the text.
-    fn show_display(&mut self, ui: &Ui, display: Rect, motion: Motion, coil: f32) -> Rect {
+    fn show_display(&mut self, canvas: &mut Canvas, display: Rect, coil: f32) -> Rect {
+        let (ui, motion) = (canvas.ui, canvas.motion);
         let items: HashMap<_, _> = self.removal.items().iter().map(|i| (i.node, i)).collect();
         let now = self.removal.items().iter().find(|i| i.is_waiting()).map(|i| i.node);
         let removed: u64 = items.values().filter(|i| i.is_removed()).map(|i| i.bytes).sum();
         let mut ribbon = std::mem::take(&mut self.ribbon);
         ribbon.removing = !items.is_empty();
-        let rect = Rect::from_min_max(display.min + vec2(0.0, 32.0), display.max - vec2(0.0, 84.0));
-        let hot = self.hot.map(|hot| hot.min(ribbon.parts()));
-        let hover = ribbon.show(ui, rect, motion, hot, coil, |part| self.look(part, &items, now));
+        let (area, pitch) = super::stage(display);
+        let hot = self.hot.as_ref().map(|hot| hot.parts.clone());
+        let hover = ribbon.show(canvas, (display, area), hot, coil, |part| self.look(part, &items, now));
         self.ribbon = ribbon;
         self.over = hover;
 
-        let hit = ui.interact(rect, Id::unique("ribbon"), Sense::CLICK);
-        let part = hover.or(self.hot);
-        let total: u64 = self.parts.iter().map(|&p| self.part_bytes(p)).sum();
-        let (bytes, label) = match part.and_then(|p| self.parts.get(p).filter(|_| p < self.ribbon.parts())) {
-            Some(&(_, Some(node))) => (self.tree.size(node), self.name(node)),
-            Some(&(block, None)) => (self.blocks[block].bytes, self.blocks[block].title.clone()),
-            None if part.is_some() => {
+        let hit = ui.interact(area, Id::unique("ribbon"), Sense::CLICK);
+        let hot = hover.map(|part| Hot { parts: part..part + 1, node: None }).or(self.hot.clone());
+        let part = hot.as_ref().map(|hot| hot.parts.start);
+        let node = hot.as_ref().and_then(|hot| hot.node);
+        let (bytes, label) = match part.map(|p| self.parts.get(p).filter(|_| p < self.ribbon.parts())) {
+            _ if node.is_some() => node.map_or((0, String::new()), |n| (self.tree.size(n), self.name(n))),
+            Some(Some(&(_, Some(node)))) => (self.tree.size(node), self.name(node)),
+            Some(Some(&(block, None))) => (self.blocks[block].bytes, self.blocks[block].title.clone()),
+            Some(None) => {
                 let small = &self.parts[self.ribbon.parts()..];
-                let label = if small.len() == 1 { t("1 smaller item") } else { t("{n} smaller items") };
-                (
-                    small.iter().map(|&p| self.part_bytes(p)).sum(),
-                    label.replace("{n}", &text::count(small.len() as u64)),
-                )
+                (small.iter().map(|&p| self.part_bytes(p)).sum(), smaller_items(small.len() as u64))
             }
-            None => (total, if self.view == View::Map { self.name(self.dir) } else { self.view.title().into() }),
+            None if self.view == View::Map => (self.tree.size(self.dir), self.name(self.dir)),
+            None => (self.parts.iter().map(|&p| self.part_bytes(p)).sum(), self.view.title().into()),
         };
         let text = if self.removal.is_removing() {
             // The number runs up to the real number.
-            let speed = if motion.still { 1.0 } else { 1.0 - (-motion.dt as f64 * 7.0).exp() };
+            let speed = if motion.jumps() { 1.0 } else { 1.0 - (-motion.dt as f64 * 7.0).exp() };
             self.counter += (removed as f64 - self.counter) * speed;
             if removed as f64 - self.counter < 1e6 {
                 self.counter = removed as f64;
@@ -504,13 +605,13 @@ impl Results {
             let (number, unit) = text::size_parts(self.counter as u64);
             let unit = removal::unit_text(self.removal.items()).replace("{unit}", unit);
             let status = removal::status_text(self.removal.items());
-            caption(ui, display, 6.0, super::DIGITS, &number, &unit, &status)
+            caption(ui, display, pitch + 1.0, super::DIGITS, &number, &unit, &status)
         } else {
             self.counter = 0.0;
             let (number, unit) = text::size_parts(bytes);
             hit.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}, {number} {unit}")));
             let color = part.map_or(super::DIGITS, |part| self.ribbon.color(part));
-            caption(ui, display, 4.0, color, &number, unit, &label)
+            caption(ui, display, pitch, color, &number, unit, &label)
         };
         self.click_ribbon(ui, hover, hit.clicked());
         text
@@ -555,12 +656,16 @@ impl Results {
                 if theme::link(ui, t("Scan again")).clicked() {
                     action = Some(Action::Scan(self.target.clone(), self.view));
                 }
+                if theme::link(ui, t("Settings")).clicked() {
+                    action = Some(Action::Settings);
+                }
             });
-            if self.denied > 0 && self.is_local() && !self.tree.path(Tree::ROOT).starts_with("/Volumes") {
+            if self.denied > 0 {
                 self.access_notice(ui);
             }
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(18.0, 2.0);
+                let space = if ui.available_width() < 410.0 { 10.0 } else { 18.0 };
+                ui.spacing_mut().item_spacing = vec2(space, 2.0);
                 let all = [View::Map, View::CleanUp, View::Large, View::Duplicates, View::Apps, View::Leftovers];
                 for view in all.into_iter().take(if self.is_local() { 6 } else { 3 }) {
                     if theme::tab(ui, self.view == view, view.title()).clicked() && self.view != view {
@@ -589,18 +694,19 @@ impl Results {
     }
 
     fn access_notice(&mut self, ui: &mut Ui) {
+        // Full Disk Access is only for the startup disk.
+        let settings = self.is_local() && !super::root(&self.target.source).starts_with("/Volumes");
         let text = if self.denied == 1 {
-            t(
-                "macOS did not let RonusDisk read 1 item. To include it, permit Full Disk Access and open RonusDisk again.",
-            )
+            t("Diskobra could not read 1 item, so the real size can be larger.")
         } else {
-            t(
-                "macOS did not let RonusDisk read {n} items. To include them, permit Full Disk Access and open RonusDisk again.",
-            )
+            t("Diskobra could not read {n} items, so the real size can be larger.")
         };
         theme::weak(ui, &text.replace("{n}", &text::count(self.denied)));
+        if settings {
+            theme::weak(ui, t("To include all items, permit Full Disk Access and open Diskobra again."));
+        }
         ui.horizontal_wrapped(|ui| {
-            if theme::link(ui, t("Open settings")).clicked() {
+            if settings && theme::link(ui, t("Open settings")).clicked() {
                 open(&["x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles".as_ref()]);
             }
             if theme::link(ui, t("Hide")).clicked() {
@@ -630,7 +736,7 @@ impl Results {
                 });
             }
             View::Duplicates => {
-                theme::weak(ui, t("RonusDisk always keeps one copy. Copies that Finder made can share their space."));
+                theme::weak(ui, t("Diskobra always keeps one copy. Copies that Finder made can share their space."));
             }
             View::Apps => {
                 theme::weak(ui, t("The size of an app includes its own data. Quit an app before you remove it."));
@@ -678,7 +784,7 @@ impl Results {
     }
 
     fn reveal(&self, node: NodeId) {
-        open(&["-R".as_ref(), "--".as_ref(), &self.tree.path(node)]);
+        show_in_finder(&self.tree.path(node));
     }
 
     /// The text for a list without items, and the action that can help.
@@ -711,7 +817,7 @@ impl Results {
                 .replace("{n}", &text::count(task.progress.files.load(Relaxed)))
                 .replace("{size}", &text::size(task.progress.bytes.load(Relaxed)));
             ui.label(text);
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            self.motion.watch(ui.ctx());
             if theme::button(ui, t("Stop")).clicked() {
                 self.duplicates.stop();
             }
@@ -720,7 +826,7 @@ impl Results {
         if matches!((self.view, &self.duplicates), (View::Duplicates, Lazy::Idle)) {
             ui.add(
                 Label::new(t(
-                    "To find files with the same content, RonusDisk must read them. This can take some minutes.",
+                    "To find files with the same content, Diskobra must read them. This can take some minutes.",
                 ))
                 .wrap(),
             );
@@ -750,7 +856,8 @@ impl Results {
 
     fn row_height(&self, ui: &Ui, row: Row, width: f32) -> f32 {
         match row {
-            Row::Item(..) if self.view == View::Map => 31.0,
+            Row::Small(..) | Row::Empty(_) => 34.0,
+            Row::Item(..) if self.view == View::Map => 34.0,
             Row::Item(..) => 46.0,
             Row::Title(b) if self.blocks[b].note.is_empty() => 40.0,
             Row::Title(b) => 38.0 + note(ui, &self.blocks[b].note, width).size().y,
@@ -799,6 +906,10 @@ impl Results {
                 Event::Range(row) => self.select_range(row),
                 Event::Enter(dir) => self.enter(dir),
                 Event::Fold(block) => self.fold(block),
+                Event::Empty => {
+                    self.show_empty = !self.show_empty;
+                    self.layout();
+                }
                 Event::Finder(node) => self.reveal(node),
             }
         }
@@ -823,9 +934,16 @@ impl Results {
             .flat_map(|row| match row {
                 Row::Item(_, node) => vec![node],
                 Row::Title(block) => self.members(block),
-                Row::Doubtful => Vec::new(),
+                Row::Doubtful | Row::Small(..) | Row::Empty(_) => Vec::new(),
             })
             .filter(|&n| !self.selection.inherits(&self.tree, n))
+            .collect();
+        // An open folder already contains the rows below it.
+        let around = |n: NodeId| std::iter::successors(self.tree.parent(n), |&n| self.tree.parent(n));
+        let nodes: Vec<_> = nodes
+            .iter()
+            .copied()
+            .filter(|&n| !around(n).any(|a| self.open.contains(&a) && nodes.contains(&a)))
             .collect();
         self.anchor = Some(anchor);
         self.select(&nodes, true);
@@ -885,6 +1003,15 @@ impl Results {
                 ui.interact(rect, ui.scope_id(), Sense::hover())
                     .widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
             }
+            Row::Small(dir, count, bytes) => {
+                let indent = (self.depth(dir) + 1.0) * INDENT;
+                let label = smaller_items(count as u64);
+                self.small_row(ui, rect.with_min_x(rect.left() + indent), &label, bytes, busy, Event::Enter(dir), out);
+            }
+            Row::Empty(count) => {
+                let label = t("{n} empty items").replace("{n}", &text::count(count as u64));
+                self.small_row(ui, rect, &label, 0, busy, Event::Empty, out);
+            }
             Row::Title(block) => self.title_row(ui, rect, block, busy, out),
             Row::Item(block, node) => self.item_row(ui, rect, (block, node), busy, out),
         }
@@ -906,18 +1033,23 @@ impl Results {
         } else {
             String::new()
         };
+        // A group of doubtful items, or an app with such a selected item.
+        let risk = if b.certain { self.selected_risk(block) } else { Some(b.note.clone()) }.map(|r| risk_text(&r));
         response.widget_info(|| {
-            let label = format!("{}, {size}. {count}{}", b.title, b.note);
+            let note = if b.certain { risk.as_deref().unwrap_or(&b.note) } else { &b.note };
+            let mark = if b.certain { "" } else { t("Risky") };
+            let details: Vec<_> = [mark, &count, note].into_iter().filter(|text| !text.is_empty()).collect();
+            let label = format!("{}, {size}. {}", b.title, details.join(". "));
             let mut info = WidgetInfo::labeled(Role::DisclosureTriangle, true, label);
             info.selected = Some(open);
             info
         });
         let active = response.hovered() || response.has_focus();
-        if active || b.part.is_some_and(|part| self.over == Some(part)) {
+        if active || b.part.is_some_and(|part| self.over == Some(part.min(self.ribbon.parts()))) {
             ui.painter().rect_filled(rect, 2, p.hover);
         }
         if active {
-            out.hot = b.part;
+            out.hot = b.part.map(|part| Hot { parts: part..part + 1, node: None });
         }
         let shift = ui.input(|i| i.modifiers.shift);
         if response.clicked() {
@@ -953,13 +1085,20 @@ impl Results {
         }
         let x = rect.left() + 36.0;
         if let Some(part) = b.part {
-            self.swatch(ui, pos2(x, rect.top() + 6.0), rect.height() - 12.0, part);
+            let part = part.min(self.ribbon.parts());
+            // In the Apps view, the first node is the app.
+            let app = b.nodes.first().copied().filter(|_| self.view == View::Apps);
+            self.swatch(ui, pos2(x, rect.top() + 5.0), rect.height() - 10.0, part..part + 1, app);
         }
         let x = if b.part.is_some() { x + SWATCH + 12.0 } else { x };
         let right = numbers(ui, rect.right_top() + vec2(0.0, 10.0), &size);
         let count = theme::line(ui, &count, TextStyle::Small, p.weak, 120.0);
-        let count_x = right - count.size().x - 12.0;
+        let mut count_x = right - count.size().x - 12.0;
         ui.painter().galley(pos2(count_x, rect.top() + 11.0), count, p.weak);
+        // An open group shows the mark on each item.
+        if risk.is_some() && (b.certain || !open) {
+            count_x = theme::risky(ui, pos2(count_x, rect.top() + 11.0));
+        }
         // A triangle shows if the block is open.
         let c = pos2(x + 4.0, rect.top() + 18.0);
         let shape = if open {
@@ -975,7 +1114,25 @@ impl Results {
             ui.painter().galley(pos2(x, rect.top() + 31.0), text, p.weak);
         }
         theme::focus_ring(ui, &response);
-        response.on_hover_cursor(CursorIcon::PointingHand);
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(risk) = risk {
+            hint(response, &risk);
+        }
+    }
+
+    /// The reason, if the user selected a doubtful item of this app.
+    fn selected_risk(&self, block: usize) -> Option<String> {
+        let files = self.blocks.iter().filter(|b| b.parent == Some(block) && !b.certain);
+        let selected = |b: &&Block| b.nodes.iter().any(|&n| self.selection.covers(&self.tree, n));
+        files.filter(selected).map(|b| b.note.clone()).reduce(|all, note| format!("{all}\n{note}"))
+    }
+
+    /// All the doubtful items that the app knows, with the reason.
+    fn risks(&self) -> impl Iterator<Item = (NodeId, &str)> {
+        let cleanup = self.cleanup.ready().into_iter().chain(self.leftovers.ready()).flatten();
+        let apps = self.apps.ready().into_iter().flatten().flat_map(|app| &app.files);
+        let doubtful = cleanup.chain(apps).filter(|group| !group.certain);
+        doubtful.flat_map(|group| group.nodes.iter().map(|&node| (node, t(&group.note))))
     }
 
     fn item_row(&self, ui: &mut Ui, rect: Rect, (block, node): (usize, NodeId), busy: bool, out: &mut Output) {
@@ -983,7 +1140,7 @@ impl Results {
         let b = &self.blocks[block];
         let plain = b.title.is_empty();
         let indent = if plain {
-            0.0
+            self.depth(node) * INDENT
         } else if b.parent.is_some() {
             56.0
         } else {
@@ -997,20 +1154,26 @@ impl Results {
         let size = text::size(self.tree.size(node));
         let is_dir = self.tree.is_dir(node);
 
-        let part = if plain { self.parts.iter().position(|&(_, n)| n == Some(node)) } else { b.part };
+        let parts = plain.then(|| self.node_parts(node));
         let row = Row::Item(block, node);
         let target = rect.with_min_x(rect.left() + 30.0);
         let acts = !busy && (is_dir || self.is_local());
         let response =
             ui.interact(target, ui.scope_id().with("open"), if busy { Sense::hover() } else { Sense::click() });
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, acts, format!("{name}, {size}")));
+        let risk = (!b.certain).then(|| risk_text(&b.note));
+        let end = risk.as_ref().map_or(String::new(), |risk| format!(". {risk}"));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, acts, format!("{name}, {size}{end}")));
         let active = response.hovered() || response.has_focus();
-        let over = plain && self.over.is_some_and(|over| part.is_some_and(|p| p.min(self.ribbon.parts()) == over));
+        let over = self.over.is_some_and(|over| parts.as_ref().is_some_and(|parts| parts.contains(&over)));
         if active || over {
             ui.painter().rect_filled(rect, 2, p.hover);
         }
         if active {
-            out.hot = part;
+            out.hot = match (&parts, b.part) {
+                (Some(parts), _) => Some(Hot { parts: parts.clone(), node: Some(node) }),
+                (None, Some(part)) => Some(Hot { parts: part..part + 1, node: None }),
+                _ => None,
+            };
         }
         let shift = ui.input(|i| i.modifiers.shift);
         if response.clicked() {
@@ -1042,12 +1205,18 @@ impl Results {
         }
 
         let mut x = rect.left() + 36.0;
-        if let Some(part) = part.filter(|_| plain) {
-            self.swatch(ui, pos2(x, rect.top() + 3.0), rect.height() - 6.0, part);
+        if let Some(parts) = parts {
+            self.swatch(ui, pos2(x, rect.top() + 2.0), rect.height() - 4.0, parts, Some(node));
+            x += SWATCH + 12.0;
+        } else if self.has_icon(node) {
+            // The item has the color of its group.
+            let part = b.part.or(b.parent.and_then(|p| self.blocks[p].part)).unwrap_or(usize::MAX);
+            let part = part.min(self.ribbon.parts());
+            self.swatch(ui, pos2(x, rect.center().y - SWATCH / 2.0), SWATCH, part..part + 1, Some(node));
             x += SWATCH + 12.0;
         }
         let places = self.view != View::Map;
-        let y = if places { rect.top() + 5.0 } else { rect.top() + 6.0 };
+        let y = if places { rect.top() + 5.0 } else { rect.top() + 8.0 };
         let right = numbers(ui, pos2(rect.right(), y + 1.0), &size);
         let shown = if is_dir { format!("{name}/") } else { name };
         let shown = theme::line(ui, &shown, TextStyle::Body, p.text, right - x - 12.0);
@@ -1056,6 +1225,8 @@ impl Results {
         if places {
             let parent = text::safe(path.parent().unwrap_or(Path::new("")));
             let hint = if last { t("The last copy stays") } else { &parent };
+            // The mark is below the size.
+            let right = if risk.is_some() { theme::risky(ui, pos2(rect.right(), y + 19.0)) } else { right };
             let parent = theme::line(ui, hint, TextStyle::Small, p.weak, right - x - 12.0);
             ui.painter().galley(pos2(x, y + 19.0), parent, p.weak);
         }
@@ -1064,22 +1235,75 @@ impl Results {
             true => t("Click to open it in the map"),
             false => t("Click to show it in Finder"),
         };
-        if response.hovered() {
-            let response =
-                response.on_hover_text(format!("{}\n{}", text::safe(path), if acts { action } else { "" }).trim_end());
-            response.on_hover_cursor(CursorIcon::PointingHand);
+        if response.hovered() || (risk.is_some() && (response.has_focus() || check.has_focus())) {
+            let path = text::safe(path);
+            let lines = [path.as_str(), risk.as_deref().unwrap_or(""), if acts { action } else { "" }];
+            let lines: Vec<_> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+            let focus = check.has_focus() && !response.hovered();
+            hint(if focus { check } else { response.on_hover_cursor(CursorIcon::PointingHand) }, &lines.join("\n"));
         }
     }
 
-    /// The color of a part, in the list.
-    fn swatch(&self, ui: &Ui, min: Pos2, height: f32, part: usize) {
-        let mut color = self.ribbon.color(part);
-        let part = part.min(self.ribbon.parts());
-        if self.over.or(self.hot).is_some_and(|hot| hot.min(self.ribbon.parts()) != part) {
-            color = color.lerp_to_gamma(pixels::BLACK, 0.45);
+    /// The number of open folders between the current folder and the node.
+    fn depth(&self, node: NodeId) -> f32 {
+        let around = std::iter::successors(self.tree.parent(node), |&n| self.tree.parent(n));
+        around.take_while(|n| self.open.contains(n)).count() as f32
+    }
+
+    /// Items without a color, in one row.
+    #[expect(clippy::too_many_arguments)]
+    fn small_row(&self, ui: &mut Ui, rect: Rect, label: &str, bytes: u64, busy: bool, event: Event, out: &mut Output) {
+        let p = theme::palette(ui);
+        let response = ui.interact(rect.with_min_x(rect.left() + 30.0), ui.scope_id().with("open"), Sense::click());
+        let size = text::size(bytes);
+        let opens = matches!(event, Event::Empty);
+        response.widget_info(|| {
+            let role = if opens { Role::DisclosureTriangle } else { Role::Button };
+            let mut info = WidgetInfo::labeled(role, !busy, format!("{label}, {size}"));
+            info.selected = opens.then_some(self.show_empty);
+            info
+        });
+        let part = self.ribbon.parts();
+        if response.hovered() || response.has_focus() || self.over == Some(part) {
+            ui.painter().rect_filled(rect, 2, p.hover);
         }
-        let selected = self.selected.get(part) == Some(&true);
-        theme::swatch(ui, Rect::from_min_size(min, vec2(SWATCH, height)), selected, color);
+        if response.hovered() || response.has_focus() {
+            out.hot = Some(Hot { parts: part..part + 1, node: None });
+        }
+        if response.clicked() && !busy {
+            out.events.push(event);
+        }
+        let x = rect.left() + 36.0;
+        self.swatch(ui, pos2(x, rect.top() + 2.0), rect.height() - 4.0, part..part + 1, None);
+        let right = numbers(ui, pos2(rect.right(), rect.top() + 9.0), &size);
+        let x = x + SWATCH + 12.0;
+        let text = theme::line(ui, label, TextStyle::Body, p.weak, right - x - 12.0);
+        ui.painter().galley(pos2(x, rect.top() + 8.0), text, p.weak);
+        theme::focus_ring(ui, &response);
+        response.on_hover_cursor(CursorIcon::PointingHand);
+    }
+
+    fn has_icon(&self, node: NodeId) -> bool {
+        self.is_local() && icons::is_app(&self.tree, node)
+    }
+
+    /// The colors of the parts, in the list. An app has its icon on them.
+    fn swatch(&self, ui: &Ui, min: Pos2, height: f32, parts: Range<usize>, node: Option<NodeId>) {
+        let hot = self.over.map(|part| part..part + 1).or(self.hot.as_ref().map(|hot| hot.parts.clone()));
+        let dim = hot.is_some_and(|hot| hot.start >= parts.end || parts.start >= hot.end);
+        let colors: Vec<_> = parts
+            .clone()
+            .map(|part| self.ribbon.color(part).lerp_to_gamma(pixels::BLACK, if dim { 0.45 } else { 0.0 }))
+            .collect();
+        // All the items without a color are one part of the ribbon.
+        let selected =
+            parts.end <= self.ribbon.parts() && parts.clone().all(|part| self.selected.get(part) == Some(&true));
+        let rect = Rect::from_min_size(min, vec2(SWATCH, height));
+        let app = node.filter(|&n| self.has_icon(n));
+        theme::swatch(ui, rect, selected, &colors, app.is_some());
+        if let Some(app) = app {
+            self.icons.borrow_mut().paint(ui, &self.tree, app, rect.center(), ICON, self.motion.jumps());
+        }
     }
 
     fn selection_bar(&mut self, ui: &mut Ui) {
@@ -1090,7 +1314,7 @@ impl Results {
             ui.horizontal_wrapped(|ui| {
                 ui.label(removal::status_text(items));
                 if !self.is_local() {
-                    theme::weak(ui, t("The current removal continues on the other computer if you close RonusDisk."));
+                    theme::weak(ui, t("The current removal continues on the other computer if you close Diskobra."));
                     return;
                 }
                 let stop = !task.progress.cancel.load(Relaxed);
@@ -1142,8 +1366,17 @@ impl Results {
             let stay = Arc::new(set.iter().filter(stays).map(|&n| self.tree.item(n)).collect::<Vec<_>>());
             copies.extend(set.iter().filter(|n| nodes.contains(n)).map(|&n| (n, stay.clone())));
         }
+        // The selected item can be a folder around a doubtful item.
+        let mut risks: HashMap<NodeId, BTreeSet<&str>> = HashMap::new();
+        for (node, reason) in self.risks().filter(|&(n, _)| !self.tree.is_removed(n)) {
+            let around = std::iter::successors(Some(node), |&n| self.tree.parent(n)).find(|n| nodes.contains(n));
+            if let Some(item) = around {
+                risks.entry(item).or_default().insert(reason);
+            }
+        }
         let (source, top) = (&self.target.source, self.selection.top());
-        self.removal = State::check(ctx, &self.engine, source, &self.tree, top, &copies);
+        let state = State::check(ctx, &self.engine, source, &self.tree, top, &copies, &risks);
+        self.removal = state;
     }
 
     /// The steps of the removal.
@@ -1163,14 +1396,21 @@ impl Results {
                 }
             },
             State::Confirm { items, last_copies, mut accepted, mut shown } => {
-                match removal::confirm(ctx, &items, last_copies, &mut accepted, &mut shown) {
+                let icon = |ui: &Ui, node: NodeId, center: Pos2, size: f32| {
+                    let shows = self.has_icon(node);
+                    if shows {
+                        self.icons.borrow_mut().paint(ui, &self.tree, node, center, size, self.motion.jumps());
+                    }
+                    shows
+                };
+                match removal::confirm(ctx, &items, last_copies, &mut accepted, &mut shown, &icon) {
                     Answer::Remove => State::work(ctx, &self.engine, &self.target.source, items),
                     Answer::Close => State::Idle,
                     _ => State::Confirm { items, last_copies, accepted, shown },
                 }
             }
             State::Work { task, items } => {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                motion.watch(ctx);
                 match task.poll() {
                     None => State::Work { task, items },
                     Some(results) => {
@@ -1187,10 +1427,11 @@ impl Results {
                 self.large.stop();
                 self.apps.stop();
                 self.leftovers.stop();
-                let cold = motion.still || (!self.ribbon.eating && motion.now - since > LEVEL_SECONDS);
+                let cold = motion.jumps() || (!self.ribbon.eating && motion.now - since > LEVEL_SECONDS);
                 match Arc::get_mut(&mut self.tree).filter(|_| cold) {
                     None => {
-                        ctx.request_repaint_after(Duration::from_millis(30));
+                        // Without a movement, only a search can still use the tree. It ends soon.
+                        ctx.request_repaint_after(Duration::from_millis(50));
                         State::Finish { items, results, since }
                     }
                     Some(tree) => {
@@ -1207,7 +1448,7 @@ impl Results {
                     }
                 }
             }
-            state @ State::Report { .. } => match removal::report(ctx, &state) {
+            state @ State::Report { .. } => match removal::report(ctx, &state, self.is_local()) {
                 Answer::Close => State::Idle,
                 Answer::Rescan => {
                     let trash = matches!(state, State::Report { trashed: 1.., .. });
@@ -1223,19 +1464,62 @@ impl Results {
     }
 }
 
+/// The folders that have almost all the content of the folder around them. Without their content, the map has only one
+/// color.
+fn open_folders(tree: &Tree, dir: NodeId) -> Vec<NodeId> {
+    const MAX_DEPTH: usize = 3;
+    let largest = |dir: &NodeId| {
+        let child = tree.children(*dir).next()?;
+        let dominates = tree.size(child) > 0 && tree.size(child) as f64 >= tree.size(*dir) as f64 * 0.9;
+        (dominates && tree.children(child).next().is_some()).then_some(child)
+    };
+    std::iter::successors(largest(&dir), largest).take(MAX_DEPTH).collect()
+}
+
+/// The node, or its content if the map shows it.
+fn add_leaves(tree: &Tree, open: &[NodeId], node: NodeId, leaves: &mut Vec<NodeId>) {
+    if open.contains(&node) {
+        tree.children(node).for_each(|child| add_leaves(tree, open, child, leaves));
+    } else {
+        leaves.push(node);
+    }
+}
+
+fn smaller_items(count: u64) -> String {
+    let label = if count == 1 { t("1 smaller item") } else { t("{n} smaller items") };
+    label.replace("{n}", &text::count(count))
+}
+
+/// The indentation of the content of an open folder.
+const INDENT: f32 = 24.0;
+/// The size of the icon of an app. macOS icons have an empty border, so the color stays visible around them.
+const ICON: f32 = 26.0;
 /// The width of the color of an item in the list.
-const SWATCH: f32 = 22.0;
+const SWATCH: f32 = 30.0;
 
 /// A checkbox keeps its ID while the list scrolls.
 fn check_id(row: Row) -> Id {
     Id::unique(match row {
-        Row::Doubtful => ("check", 0, 0),
+        Row::Doubtful | Row::Small(..) | Row::Empty(_) => ("check", 0, 0),
         Row::Title(block) => ("check", block, NodeId::MAX),
         Row::Item(block, node) => ("check", block, node),
     })
 }
 
-const DOUBTFUL: &str = "Open and examine each item before you select it. RonusDisk cannot know if you need it.";
+const DOUBTFUL: &str = "Open and examine each item before you select it. Diskobra cannot know if you need it.";
+
+fn risk_text(reason: &str) -> String {
+    t("Risky: {reason}").replace("{reason}", reason)
+}
+
+/// A text next to a row, for the pointer and for the keyboard.
+fn hint(response: Response, text: &str) {
+    if response.has_focus() && !response.hovered() {
+        response.show_tooltip_text(text);
+    } else {
+        response.on_hover_text(text);
+    }
+}
 
 /// If the search is in progress, and if it failed.
 fn state<T>(lazy: &Lazy<T>) -> (bool, bool) {
@@ -1263,6 +1547,10 @@ fn numbers(ui: &Ui, right: Pos2, text: &str) -> f32 {
     let x = right.x - galley.size().x;
     ui.painter().galley(pos2(x, right.y), galley, p.text);
     x
+}
+
+pub fn show_in_finder(path: &Path) {
+    open(&["-R".as_ref(), "--".as_ref(), path]);
 }
 
 fn open(args: &[&Path]) {
