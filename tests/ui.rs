@@ -3,7 +3,7 @@
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use eframe::egui::{Key, Theme, Vec2, vec2};
+use eframe::egui::{Color32, Key, Modifiers, Theme, Vec2, vec2};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, Node};
 use ronus::remove::Removal;
@@ -71,7 +71,7 @@ fn demo_tree() -> Tree {
             parent = *dirs.entry(dir.to_owned()).or_insert_with(|| {
                 let size = if is_dir { 0 } else { size };
                 let modified = 1_600_000_000 + size as i64 % 1000;
-                tree.push(parent, &Entry { name: dir.file_name().unwrap(), size, modified, is_dir })
+                tree.push(parent, &Entry { name: dir.file_name().unwrap(), size, modified, inode: 1, is_dir })
             });
         }
     };
@@ -195,6 +195,7 @@ fn demo() -> Engine {
         },
         removal: |source, _| if matches!(source, Source::Local(_)) { Removal::Trash } else { Removal::Permanent },
         remove: |_, _, _| Ok(()),
+        is_unchanged: |_, _| true,
     }
 }
 
@@ -318,9 +319,9 @@ fn a_permanent_removal_needs_a_second_act() {
     static REMOVED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let mut engine = demo();
     engine.removal = |_, _| Removal::Permanent;
-    engine.remove = |_, path, confirmed| {
+    engine.remove = |_, item, confirmed| {
         assert_eq!(confirmed, Removal::Permanent);
-        REMOVED.lock().unwrap().push(path.to_owned());
+        REMOVED.lock().unwrap().push(item.path.clone());
         Ok(())
     };
     let mut h = scanned(engine);
@@ -360,6 +361,295 @@ fn shows_each_error_and_keeps_the_item() {
     h.get_by_label("This item is protected.");
     click(&mut h, "Done");
     assert!(find(&h, "Select usr").is_some());
+}
+
+#[test]
+fn a_search_does_not_block_the_end_of_a_removal() {
+    let mut engine = demo();
+    engine.cleanup = |_, _| {
+        std::thread::sleep(Duration::from_millis(150));
+        Vec::new()
+    };
+    let mut h = scanned(engine);
+    click(&mut h, "Select usr");
+    h.get_by_label("Clean up").click();
+    h.run_steps(2);
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removed 1 item");
+}
+
+/// Starts the search for duplicates.
+fn with_duplicates(engine: Engine) -> Harness<'static, App> {
+    let mut h = scanned(engine);
+    h.get_by_label("Duplicates").click();
+    h.run_steps(3);
+    click(&mut h, "Find duplicates");
+    wait(&mut h, "2 copies");
+    h
+}
+
+#[test]
+fn removes_a_duplicate_only_if_an_unchanged_copy_stays() {
+    let mut engine = demo();
+    engine.remove = |_, item, _| {
+        assert!(!item.path.ends_with("Teaser.mov"), "the other copy changed");
+        Ok(())
+    };
+    engine.is_unchanged = |_, item| !item.path.ends_with("Movies/Old trailers/Teaser.mov");
+    let mut h = with_duplicates(engine);
+    // The rule is valid for each view.
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    for folder in ["Users, ", "demo, ", "Downloads, "] {
+        open(&h, folder);
+        h.run_steps(3);
+    }
+    click(&mut h, "Select Teaser.mov");
+    click(&mut h, "Select Interview, camera B.mov");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removed 1 item, 14.90 GB");
+    wait(&mut h, "did not find an unchanged copy");
+}
+
+#[test]
+fn warns_about_the_folders_around_all_the_copies() {
+    let mut h = with_duplicates(demo());
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    for folder in ["Users, ", "demo, "] {
+        open(&h, folder);
+        h.run_steps(3);
+    }
+    click(&mut h, "Select Downloads");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    assert!(find(&h, "This also removes all the copies").is_none());
+    click(&mut h, "Cancel");
+    click(&mut h, "Select Movies");
+    click(&mut h, "Remove…");
+    wait(&mut h, "This also removes all the copies of 2 duplicate files");
+}
+
+#[test]
+fn stop_keeps_the_other_items() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static CONTINUE: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.remove = |_, _, _| {
+        CALLS.fetch_add(1, Relaxed);
+        while CONTINUE.load(Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+    let mut h = scanned(engine);
+    click(&mut h, "Select opt");
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removing: 0 of 2");
+    click(&mut h, "Stop");
+    CONTINUE.store(1, Relaxed);
+    wait(&mut h, "Removed 1 item, 6.10 GB");
+    h.get_by_label("You stopped before 1 item.");
+    click(&mut h, "Done");
+    assert_eq!(CALLS.load(Relaxed), 1);
+    assert!(find(&h, "Select opt").is_none());
+    // The other item is still there, and still selected.
+    assert!(find(&h, "Select usr").is_some());
+    h.get_by_label("1 item · 1.40 GB");
+}
+
+/// Removes almost all the content of the largest folder, and goes back to its parent.
+fn after_a_large_removal() -> Harness<'static, App> {
+    let mut h = scanned(demo());
+    for folder in ["Users, ", "demo, ", "Movies, "] {
+        open(&h, folder);
+        h.run_steps(3);
+    }
+    for item in ["Select Patagonia", "Select Interview, camera A", "Select Interview, camera B"] {
+        click(&mut h, item);
+    }
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removed 3 items, 94.50 GB");
+    click(&mut h, "Done");
+    click(&mut h, "‹ Back");
+    h.remove_cursor();
+    h.run_steps(3);
+    h
+}
+
+#[test]
+fn the_map_is_in_order_after_a_removal() {
+    let h = after_a_large_removal();
+    let mut rows: Vec<_> = h
+        .get_all_by_label_contains("Select ")
+        .map(|n| (n.rect().top() as i32, n.accesskit_node().label().unwrap()))
+        .collect();
+    rows.sort();
+    let names: Vec<_> = rows.iter().map(|(_, label)| label.split([' ', ',']).nth(1).unwrap()).collect();
+    assert_eq!(names, ["Pictures", "Library", "Downloads", "Projects", "Music", "Documents", ".Trash", "Movies"]);
+    h.get_by_label("demo, 160.12 GB");
+}
+
+#[test]
+fn logs_a_scan_that_the_user_stops() {
+    let mut engine = demo();
+    engine.scan = |_, progress| {
+        while !progress.cancel.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(std::io::ErrorKind::Interrupted.into())
+    };
+    // The log can have lines of earlier test runs.
+    let path = format!("/stopped-by-test-{}", std::process::id());
+    let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, Some(&path));
+    wait(&mut h, "Stop");
+    h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Stop").click();
+    h.run_steps(3);
+    let log = std::fs::read_to_string(ronus::log::DIR.get().unwrap().join("ronus-disk.jsonl")).unwrap_or_default();
+    assert!(log.lines().any(|l| l.contains(&path) && l.contains("\"result\":\"stopped\"")));
+}
+
+/// The selected rows of the map, from top to bottom.
+fn selected(h: &Harness<'static, App>) -> Vec<String> {
+    let on = |n: &Node<'_>| n.accesskit_node().toggled() == Some(eframe::egui::accesskit::Toggled::True);
+    let boxes = h.get_all_by_label_contains("Select ").filter(on);
+    let mut rows: Vec<_> = boxes.map(|n| (n.rect().top() as i32, n.accesskit_node().label().unwrap())).collect();
+    rows.sort();
+    rows.into_iter().map(|(_, label)| label["Select ".len()..].split(',').next().unwrap().to_owned()).collect()
+}
+
+fn shift_click(h: &mut Harness<'static, App>, text: &str) {
+    h.get_all_by_label_contains(text).next().unwrap().click_modifiers(Modifiers::SHIFT);
+    h.run_steps(3);
+    h.run_steps(1);
+}
+
+#[test]
+fn shift_selects_all_the_rows_between_two_rows() {
+    let mut h = scanned(demo());
+    click(&mut h, "Select System");
+    shift_click(&mut h, "Select opt");
+    assert_eq!(selected(&h), ["System", "Applications", "private", "opt"]);
+    // The range is from the first click. A click on the row itself does not open the folder.
+    shift_click(&mut h, "Library, ");
+    assert_eq!(selected(&h), ["Library", "System", "Applications", "private", "opt"]);
+    h.get_by_label("Select Users, 254.62 GB");
+}
+
+#[test]
+fn shift_works_with_the_keyboard() {
+    let mut h = scanned(demo());
+    h.get_by_label_contains("Select Library").focus();
+    h.run_steps(2);
+    h.key_press(Key::Space);
+    h.run_steps(2);
+    for _ in 0..2 {
+        h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowDown);
+        h.run_steps(2);
+    }
+    assert_eq!(selected(&h), ["Library", "System", "Applications"]);
+    h.get_by_label_contains("Select opt").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Space);
+    h.run_steps(2);
+    assert_eq!(selected(&h), ["Library", "System", "Applications", "private", "opt"]);
+}
+
+#[test]
+fn a_range_does_not_go_into_doubtful_items() {
+    let mut engine = demo();
+    engine.cleanup = |tree, _| {
+        let doubtful = ["Movies", "Pictures", "Music"];
+        vec![
+            group("App caches", "", true, nodes(tree, &["Library/Caches/com.example.maps", "Downloads"])),
+            group("Installers", "", false, nodes(tree, &doubtful)),
+            group("Logs", "", false, nodes(tree, &["Documents"])),
+        ]
+    };
+    let mut h = scanned(engine);
+    h.get_by_label("Clean up").click();
+    wait(&mut h, "App caches");
+    click(&mut h, "Select App caches");
+    shift_click(&mut h, "Select Music");
+    h.get_by_label_contains("3 items · ");
+    // In one doubtful group, a range is an explicit act.
+    shift_click(&mut h, "Select Movies");
+    h.get_by_label_contains("5 items · ");
+    shift_click(&mut h, "Select Documents");
+    h.get_by_label_contains("6 items · ");
+}
+
+#[test]
+fn a_range_keeps_one_copy_of_each_duplicate() {
+    let mut h = with_duplicates(demo());
+    click(&mut h, "Select Interview, camera B.mov");
+    shift_click(&mut h, "Select Teaser.mov");
+    h.get_by_label("2 items · 17.21 GB");
+    click(&mut h, "Clear");
+    // The first box is for the set, and the others are for the two copies.
+    click(&mut h, "Teaser.mov, 2.31 GB. 2 copies");
+    h.get_all_by_label("Select Teaser.mov, 2.31 GB").nth(1).unwrap().click();
+    h.run_steps(3);
+    h.get_all_by_label("Teaser.mov, 2.31 GB").last().unwrap().click_modifiers(Modifiers::SHIFT);
+    h.run_steps(3);
+    h.get_by_label("1 item · 2.31 GB");
+    h.get_by_label_contains("keeps the last copy");
+}
+
+#[test]
+fn animations_do_not_block_the_user() {
+    let mut h = scanned(demo());
+    h.state_mut().still = false;
+    // The first picture after a scan moves for approximately one second.
+    h.get_by_label("Scan again").click();
+    wait(&mut h, "Clean up");
+    h.get_by_label("Clean up").click();
+    h.run_steps(1);
+    wait(&mut h, "App caches");
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removed 1 item");
+}
+
+/// The colors of the cells at the left (the ribbon) and at the right (the list) of the window.
+fn colors(h: &Harness<'static, App>) -> [std::collections::HashSet<Color32>; 2] {
+    let mut sides = [(); 2].map(|_| std::collections::HashSet::new());
+    for shape in &h.output().shapes {
+        if let eframe::egui::Shape::Mesh(mesh) = &shape.shape {
+            let right = mesh.calc_bounds().left() > 637.0;
+            sides[right as usize].extend(mesh.vertices.iter().map(|v| v.color));
+        }
+    }
+    sides
+}
+
+#[test]
+fn the_list_has_the_colors_of_the_ribbon() {
+    let mut h = scanned(demo());
+    for folder in ["Users, ", "demo, "] {
+        open(&h, folder);
+        h.run_steps(3);
+    }
+    h.remove_cursor();
+    h.run_steps(3);
+    let [ribbon, list] = colors(&h);
+    for color in &ui::pixels::PARTS[..8] {
+        assert!(ribbon.contains(color) && list.contains(color), "{color:?}");
+    }
+    assert!(!ribbon.contains(&ui::pixels::PARTS[8]) && !list.contains(&ui::pixels::PARTS[8]));
 }
 
 #[test]
@@ -453,6 +743,11 @@ fn gpu_snapshot_screens() {
 }
 
 #[test]
+fn gpu_snapshot_after_removal() {
+    save(&mut after_a_large_removal(), "after-removal");
+}
+
+#[test]
 fn gpu_snapshot_scan() {
     let mut engine = demo();
     engine.scan = |_, progress| {
@@ -478,46 +773,7 @@ fn gpu_snapshot_readme() {
     std::fs::create_dir_all(&images).unwrap();
     icon(&root.join("assets/icon.png"));
 
-    static STEP: AtomicU64 = AtomicU64::new(0);
-    const SCAN_FRAMES: u64 = 70;
-    let mut engine = demo();
-    engine.scan = |_, progress| {
-        while STEP.load(Relaxed) < SCAN_FRAMES && !progress.cancel.load(Relaxed) {
-            progress.files.store(STEP.load(Relaxed) * 18_347, Relaxed);
-            progress.bytes.store(STEP.load(Relaxed) * 4_368_210_000, Relaxed);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        Ok(demo_tree())
-    };
-    let frames = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frames");
-    _ = std::fs::remove_dir_all(&frames);
-    std::fs::create_dir_all(&frames).unwrap();
-    let builder = Harness::builder().with_size(vec2(1180.0, 760.0)).with_pixels_per_point(2.0).with_theme(Theme::Dark);
-    let mut h: Harness<'static, App> = builder.with_step_dt(0.05).build_eframe(|cc| App::new(cc, engine, None));
-    wait(&mut h, "Scan Macintosh HD");
-    click(&mut h, "Scan Macintosh HD");
-    h.remove_cursor();
-    for frame in 0..175 {
-        for (time, folder) in [(95, "Users, "), (125, "demo, ")] {
-            if frame == time {
-                open(&h, folder);
-                h.remove_cursor();
-            }
-        }
-        STEP.store(frame, Relaxed);
-        std::thread::sleep(Duration::from_millis(15));
-        h.step();
-        let image = h.render().unwrap();
-        if frame == 52 {
-            image.save(images.join("scan.png")).unwrap();
-        }
-        image.save(frames.join(format!("{frame:03}.png"))).unwrap();
-    }
-    let gif = "fps=20,scale=820:-1:flags=area,split[a][b];[a]palettegen=max_colors=96[p];[b][p]paletteuse=dither=none";
-    let mut ffmpeg = std::process::Command::new("ffmpeg");
-    ffmpeg.args(["-v", "error", "-y", "-framerate", "20", "-i"]).arg(frames.join("%03d.png"));
-    ffmpeg.args(["-vf", gif]).arg(images.join("ronusdisk.gif"));
-    assert!(ffmpeg.status().unwrap().success());
+    film(&images);
 
     let mut h = scanned(demo());
     for folder in ["Users, ", "demo, "] {
@@ -535,6 +791,57 @@ fn gpu_snapshot_readme() {
     h.render().unwrap().save(images.join("cleanup.png")).unwrap();
 }
 
+/// The GIF: the disks, the scan, the map and a removal.
+fn film(images: &Path) {
+    static STEP: AtomicU64 = AtomicU64::new(0);
+    const SCAN: u64 = 80;
+    let mut engine = demo();
+    engine.volumes =
+        || vec![disk("Macintosh HD", "/", 494, if STEP.load(Relaxed) >= 190 { 307 } else { 187 }, Kind::Startup)];
+    engine.scan = |_, progress| {
+        while STEP.load(Relaxed) < SCAN && !progress.cancel.load(Relaxed) {
+            let done = STEP.load(Relaxed).saturating_sub(16);
+            progress.files.store(done * 18_347, Relaxed);
+            progress.bytes.store(done * 4_790_210_000, Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(demo_tree())
+    };
+    engine.removal = |_, _| Removal::Permanent;
+    let frames = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frames");
+    std::fs::create_dir_all(&frames).unwrap();
+    let builder = Harness::builder().with_size(vec2(1000.0, 640.0)).with_pixels_per_point(2.0).with_theme(Theme::Dark);
+    let mut h: Harness<'static, App> = builder.with_step_dt(0.05).build_eframe(|cc| App::new(cc, engine, None));
+    const FRAMES: u64 = 265;
+    for frame in 0..FRAMES {
+        STEP.store(frame, Relaxed);
+        match frame {
+            16 => find(&h, "Scan Macintosh HD").unwrap().click_accesskit(),
+            130 => open(&h, "Users, "),
+            145 => open(&h, "demo, "),
+            165 => h.get_by_label_contains("Select Movies").click_accesskit(),
+            168 => h.get_by_label_contains("Select Downloads").click_accesskit(),
+            175 => h.get_by_label("Remove…").click_accesskit(),
+            182 => h.get_by_label_contains("I understand").click_accesskit(),
+            190 => h.get_by_label("Delete permanently").click_accesskit(),
+            _ => {}
+        }
+        h.remove_cursor();
+        std::thread::sleep(Duration::from_millis(8));
+        h.step();
+        let image = h.render().unwrap();
+        if frame == 64 {
+            image.save(images.join("scan.png")).unwrap();
+        }
+        image.save(frames.join(format!("{frame:03}.png"))).unwrap();
+    }
+    let gif = "fps=20,scale=800:-1:flags=area,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=none";
+    let mut ffmpeg = std::process::Command::new("ffmpeg");
+    ffmpeg.args(["-v", "error", "-y", "-framerate", "20", "-i"]).arg(frames.join("%03d.png"));
+    ffmpeg.args(["-frames:v", &FRAMES.to_string(), "-vf", gif]).arg(images.join("ronusdisk.gif"));
+    assert!(ffmpeg.status().unwrap().success());
+}
+
 /// The spiral on a black squircle with the margins of a macOS icon.
 fn icon(path: &Path) {
     use eframe::egui::{Mesh, Rect, pos2};
@@ -542,7 +849,7 @@ fn icon(path: &Path) {
     let mut h = Harness::builder().with_size(vec2(1024.0, 1024.0)).build_ui(|ui| {
         ui.painter().rect_filled(ui.max_rect().expand(50.0), 0, BLACK);
         let leds = Leds::new(Rect::from_center_size(pos2(512.0, 512.0), vec2(700.0, 700.0)), 20.0, 1.0);
-        let cells = trace(leds.cols, leds.rows, spiral(leds.cols, leds.rows));
+        let cells = trace(leds.cols, leds.rows, spiral(leds.cols, leds.rows, 0.0).into_iter());
         let mut mesh = Mesh::default();
         for (i, cell) in cells.iter().enumerate() {
             let heat = 0.22 + 0.78 * (1.0 - i as f32 / cells.len() as f32).powf(1.2);

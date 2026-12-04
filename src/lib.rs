@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
-pub use tree::{NodeId, Tree};
+pub use tree::{Item, NodeId, Tree};
 
 /// The disk or directory that the user selected.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,11 +62,19 @@ impl Source {
         }
     }
 
-    /// Removes one path. `confirmed` is the removal type that the user accepted.
-    pub fn remove(&self, path: &Path, confirmed: remove::Removal) -> io::Result<()> {
+    /// Removes one item. `confirmed` is the removal type that the user accepted.
+    pub fn remove(&self, item: &Item, confirmed: remove::Removal) -> io::Result<()> {
         match self {
-            Self::Local(_) => remove::remove(path, confirmed),
-            Self::Remote(host, _) => remote::remove(host, path),
+            Self::Local(root) => remove::remove(root, item, confirmed),
+            Self::Remote(host, root) => remote::remove(host, root, item, confirmed),
+        }
+    }
+
+    /// Tells if the item is still as the scan found it. An SSH host cannot answer this.
+    pub fn is_unchanged(&self, item: &Item) -> bool {
+        match self {
+            Self::Local(root) => remove::is_unchanged(root, item),
+            Self::Remote(..) => false,
         }
     }
 }

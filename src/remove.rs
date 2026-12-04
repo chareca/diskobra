@@ -1,6 +1,8 @@
 //! Removal of local files.
 
-use std::ffi::{CStr, CString, OsStr};
+use crate::Item;
+use std::ffi::{CStr, CString, OsStr, c_int};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -13,6 +15,10 @@ pub enum Removal {
     Trash,
     Permanent,
 }
+
+pub(crate) const PROTECTED: &str = "This path is protected.";
+pub(crate) const CHANGED: &str = "This item changed after the scan. Scan again.";
+pub(crate) const VOLUME: &str = "This path is a volume or contains a volume.";
 
 /// A protected path and all its content.
 const ALL: usize = usize::MAX;
@@ -90,7 +96,7 @@ fn id(path: &Path) -> Option<Id> {
     fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-fn refused(text: &'static str) -> io::Error {
+pub(crate) fn refused(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, text)
 }
 
@@ -118,7 +124,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
     let plain = path.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) if plain && path.is_absolute() => Ok(parent.canonicalize()?.join(name)),
-        _ => Err(refused("This path is protected.")),
+        _ => Err(refused(PROTECTED)),
     }
 }
 
@@ -126,7 +132,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 fn guard(path: &Path, home: &Path) -> io::Result<()> {
     let target = fs::symlink_metadata(path)?;
     let target_id = (target.dev(), target.ino());
-    let parent = path.parent().ok_or_else(|| refused("This path is protected."))?;
+    let parent = path.parent().ok_or_else(|| refused(PROTECTED))?;
     let home = home.canonicalize()?;
     let trashes = volume(parent)?.0.join(".Trashes");
 
@@ -145,7 +151,7 @@ fn guard(path: &Path, home: &Path) -> io::Result<()> {
         let id = id(ancestor).ok_or_else(|| refused("The app could not examine this path."))?;
         if let Some(levels) = rules.iter().filter(|r| r.0 == id).map(|r| r.1).max() {
             if depth < levels {
-                return Err(refused("This path is protected."));
+                return Err(refused(PROTECTED));
             }
             break;
         }
@@ -156,13 +162,13 @@ fn guard(path: &Path, home: &Path) -> io::Result<()> {
     }
     let contains_volume = || mounted.iter().any(|m| m.ancestors().skip(1).any(|a| id(a) == Some(target_id)));
     if target.is_dir() && (target.dev() != fs::metadata(parent)?.dev() || contains_volume()) {
-        return Err(refused("This path is a volume or contains a volume."));
+        return Err(refused(VOLUME));
     }
     Ok(())
 }
 
 fn removal_of(path: &Path, home: &Path) -> io::Result<Removal> {
-    let parent = path.parent().ok_or_else(|| refused("This path is protected."))?;
+    let parent = path.parent().ok_or_else(|| refused(PROTECTED))?;
     let (volume, local) = volume(parent)?;
     let inside = |trash: &Path| id(trash).is_some_and(|t| parent.ancestors().any(|a| id(a) == Some(t)));
     let in_trash = inside(&home.join(".Trash")) || inside(&volume.join(".Trashes"));
@@ -176,26 +182,159 @@ pub fn removal(path: &Path) -> Removal {
     resolve(path).and_then(|p| removal_of(&p, &home)).unwrap_or(Removal::Trash)
 }
 
-pub fn remove(path: &Path, confirmed: Removal) -> io::Result<()> {
-    let home = env::home_dir().ok_or_else(|| refused("The app could not find the home directory."))?;
-    remove_with_home(path, confirmed, &home)
+/// Returns the error of the last system call if its result is negative.
+fn check(result: c_int) -> io::Result<c_int> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
 }
 
-fn remove_with_home(path: &Path, confirmed: Removal, home: &Path) -> io::Result<()> {
-    let checked = resolve(path).and_then(|path| {
+fn open_at(parent: c_int, name: &CStr, flags: c_int) -> io::Result<OwnedFd> {
+    let flags = flags | libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `name` ends with a zero. The descriptor is new, and no other code has it.
+    unsafe { check(libc::openat(parent, name.as_ptr(), flags)).map(|fd| OwnedFd::from_raw_fd(fd)) }
+}
+
+fn stat_at(parent: &OwnedFd, name: &CStr) -> io::Result<libc::stat> {
+    // SAFETY: `stat` is plain data, and `name` ends with a zero.
+    unsafe {
+        let mut stat: libc::stat = mem::zeroed();
+        check(libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW)).map(|_| stat)
+    }
+}
+
+fn is_dir(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+/// An item of the scan in its open parent directory. A new link in the path has no effect on an open directory.
+struct Found {
+    parent: OwnedFd,
+    name: CString,
+    stat: libc::stat,
+}
+
+impl Found {
+    /// Follows the path as the scan did: the root can be a link, but nothing below it.
+    fn new(root: &Path, item: &Item) -> io::Result<Self> {
+        let below = item.path.strip_prefix(root).map_err(|_| refused(PROTECTED))?;
+        let plain = root.is_absolute() && below.components().all(|c| matches!(c, Component::Normal(_)));
+        let (Some(dirs), Some(name), true) = (below.parent(), below.file_name(), plain) else {
+            return Err(refused(PROTECTED));
+        };
+        let name = CString::new(name.as_bytes())?;
+        let find = || {
+            let mut parent = open_at(libc::AT_FDCWD, &CString::new(root.as_os_str().as_bytes())?, libc::O_SEARCH)?;
+            for dir in dirs {
+                parent =
+                    open_at(parent.as_raw_fd(), &CString::new(dir.as_bytes())?, libc::O_SEARCH | libc::O_NOFOLLOW)?;
+            }
+            let stat = stat_at(&parent, &name)?;
+            Ok((parent, stat))
+        };
+        let (parent, stat) = find().map_err(|e: io::Error| match e.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => refused(CHANGED),
+            _ => e,
+        })?;
+        // An empty file on exFAT or FAT has a temporary inode at the end of the range.
+        let temporary = |inode: u64| inode > u64::MAX - u64::from(u32::MAX);
+        let same_inode = stat.st_ino == item.inode || (temporary(stat.st_ino) && temporary(item.inode));
+        // The time of a directory changes with each removal in it.
+        let same_time = item.is_dir || stat.st_mtime == item.modified;
+        if is_dir(&stat) != item.is_dir || !same_inode || !same_time {
+            return Err(refused(CHANGED));
+        }
+        Ok(Self { parent, name, stat })
+    }
+
+    fn path(&self) -> io::Result<PathBuf> {
+        let mut buffer = [0; libc::PATH_MAX as usize];
+        // SAFETY: `F_GETPATH` writes a maximum of `PATH_MAX` bytes.
+        check(unsafe { libc::fcntl(self.parent.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) })?;
+        Ok(path_of(&buffer).join(OsStr::from_bytes(self.name.to_bytes())))
+    }
+}
+
+fn names(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    let mut names = Vec::new();
+    // SAFETY: `fdopendir` gets its own descriptor, and `closedir` closes it. `d_name` ends with a zero.
+    unsafe {
+        let copy = dir.try_clone()?;
+        let stream = libc::fdopendir(copy.as_raw_fd());
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = copy.into_raw_fd();
+        let error = loop {
+            *libc::__error() = 0;
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break io::Error::last_os_error();
+            }
+            let name = CStr::from_ptr((*entry).d_name.as_ptr());
+            if !matches!(name.to_bytes(), b"." | b"..") {
+                names.push(name.to_owned());
+            }
+        };
+        libc::closedir(stream);
+        if error.raw_os_error() != Some(0) {
+            return Err(error);
+        }
+    }
+    Ok(names)
+}
+
+/// Removes an entry of an open directory and all its content. It does not follow links and does not enter a volume.
+/// The system has no removal by inode: a file that another process replaces after the last check is not safe.
+fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()> {
+    let mut flags = 0;
+    if is_dir(stat) {
+        flags = libc::AT_REMOVEDIR;
+        let dir = open_at(parent.as_raw_fd(), name, libc::O_NOFOLLOW)?;
+        let opened = stat_at(&dir, c".")?;
+        if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+            return Err(refused(CHANGED));
+        }
+        for name in names(&dir)? {
+            let entry = stat_at(&dir, &name)?;
+            if entry.st_dev != stat.st_dev {
+                return Err(refused(VOLUME));
+            }
+            remove_at(&dir, &name, &entry)?;
+        }
+    }
+    // SAFETY: `name` ends with a zero.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
+}
+
+/// Tells if the item is still as the scan found it.
+pub fn is_unchanged(root: &Path, item: &Item) -> bool {
+    Found::new(root, item).is_ok()
+}
+
+pub fn remove(root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
+    let home = env::home_dir().ok_or_else(|| refused("The app could not find the home directory."))?;
+    remove_with_home(root, item, confirmed, &home)
+}
+
+fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -> io::Result<()> {
+    let examine = || {
+        let path = Found::new(root, item)?.path()?;
         guard(&path, home)?;
         if removal_of(&path, home)? != confirmed {
             return Err(refused("The type of removal changed. Select the item again."));
         }
-        Ok(path)
-    });
+        // The guard needs some time. Find the item again, immediately before the removal.
+        let found = Found::new(root, item)?;
+        if found.path()? != path {
+            return Err(refused(CHANGED));
+        }
+        Ok((found, path))
+    };
     let event = if confirmed == Removal::Trash { "trash" } else { "remove" };
-    let target = path.to_string_lossy();
-    let path = checked.inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
+    let target = item.path.to_string_lossy();
+    let (found, path) = examine().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
     let result = match confirmed {
         Removal::Trash => move_to_trash(&path),
-        Removal::Permanent => fs::symlink_metadata(&path)
-            .and_then(|m| if m.is_dir() { fs::remove_dir_all(&path) } else { fs::remove_file(&path) }),
+        Removal::Permanent => remove_at(&found.parent, &found.name, &found.stat),
     };
     match &result {
         Ok(()) => crate::log::event(event, &target, "ok", ""),
@@ -204,6 +343,8 @@ fn remove_with_home(path: &Path, confirmed: Removal, home: &Path) -> io::Result<
     result
 }
 
+/// `NSFileManager` accepts only a path. If another process replaces a directory of the path between the last check and
+/// this call, a different item goes to the Trash. The user can put it back from there.
 fn move_to_trash(path: &Path) -> io::Result<()> {
     // The crate changes a name that is not UTF-8. The new name can be the name of a different file.
     if path.to_str().is_none() {
@@ -247,6 +388,15 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "x").unwrap();
             path
+        }
+
+        fn item(&self, path: &Path) -> Item {
+            let m = fs::symlink_metadata(path).unwrap();
+            Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir() }
+        }
+
+        fn remove(&self, path: &Path, confirmed: Removal) -> io::Result<()> {
+            remove_with_home(&self.0, &self.item(path), confirmed, &self.home())
         }
 
         fn allows(&self, path: &Path) -> bool {
@@ -347,23 +497,106 @@ mod tests {
         let home = t.home();
         let file = t.file("home/a");
         // A false confirmation. This must not remove the file, and must not use the Trash.
-        assert!(remove_with_home(&file, Removal::Permanent, &home).is_err());
+        assert!(t.remove(&file, Removal::Permanent).is_err());
         let trashed = t.file("home/.Trash/b/c");
-        assert!(remove_with_home(&trashed, Removal::Trash, &home).is_err());
+        assert!(t.remove(&trashed, Removal::Trash).is_err());
         assert!(file.exists() && trashed.exists());
         assert_eq!(removal_of(&file, &home).unwrap(), Removal::Trash);
 
         let kept = t.file("kept/d");
         symlink(t.0.join("kept"), home.join(".Trash/b/link")).unwrap();
         symlink(t.0.join("kept"), home.join(".Trash/link")).unwrap();
-        remove_with_home(&home.join(".Trash/link"), Removal::Permanent, &home).unwrap();
-        remove_with_home(&home.join(".Trash/b"), Removal::Permanent, &home).unwrap();
+        t.remove(&home.join(".Trash/link"), Removal::Permanent).unwrap();
+        t.remove(&home.join(".Trash/b"), Removal::Permanent).unwrap();
         assert!(!home.join(".Trash/b").exists() && fs::symlink_metadata(home.join(".Trash/link")).is_err());
         assert!(kept.exists());
         // A link in the Trash to a directory outside: its content is not in the Trash.
         symlink(t.0.join("kept"), home.join(".Trash/link")).unwrap();
-        assert!(remove_with_home(&home.join(".Trash/link/d"), Removal::Permanent, &home).is_err());
+        assert!(t.remove(&home.join(".Trash/link/d"), Removal::Permanent).is_err());
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn refuses_an_item_that_changed_after_the_scan() {
+        let t = Temp::new("changed");
+        let home = t.home();
+        let trash = t.dir("home/.Trash");
+        let remove = |item: &Item| remove_with_home(&t.0, item, Removal::Permanent, &home);
+        let changed = |item: &Item| {
+            assert!(!is_unchanged(&t.0, item));
+            assert_eq!(remove(item).unwrap_err().to_string(), CHANGED);
+        };
+
+        // A middle directory becomes a link, also to a different directory in the Trash.
+        let item = t.item(&t.file("home/.Trash/cache/data/x"));
+        let dir = t.item(&trash.join("cache/data"));
+        assert!(is_unchanged(&t.0, &item) && is_unchanged(&t.0, &dir));
+        fs::rename(trash.join("cache"), trash.join("moved")).unwrap();
+        symlink(trash.join("moved"), trash.join("cache")).unwrap();
+        changed(&item);
+        changed(&dir);
+        assert!(trash.join("moved/data/x").exists());
+
+        // The same name, but a different file, time or type.
+        let path = t.file("home/.Trash/file");
+        let item = t.item(&path);
+        fs::rename(&path, trash.join("old")).unwrap();
+        fs::copy(trash.join("old"), &path).unwrap();
+        let time = fs::metadata(trash.join("old")).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        changed(&item);
+        changed(&Item { modified: item.modified - 1, ..t.item(&path) });
+        changed(&Item { is_dir: true, ..t.item(&path) });
+        assert!(path.exists());
+        remove(&t.item(&path)).unwrap();
+        assert!(!path.exists());
+
+        // The time of a directory changes when the user removes its content.
+        t.file("home/.Trash/dir/a");
+        let dir = t.item(&trash.join("dir"));
+        remove(&Item { modified: 0, ..dir }).unwrap();
+
+        // The root can be a link. An item outside the root is not an item of the scan.
+        let root = t.0.join("root");
+        symlink(&trash, &root).unwrap();
+        let item = t.item(&root.join("old"));
+        assert!(remove_with_home(&trash, &item, Removal::Permanent, &home).is_err());
+        remove_with_home(&root, &item, Removal::Permanent, &home).unwrap();
+        assert!(!trash.join("old").exists());
+        assert!(remove_with_home(&root, &t.item(&root), Removal::Permanent, &home).is_err());
+    }
+
+    /// The inodes of the scan must be the inodes of the removal on each file system.
+    #[test]
+    #[ignore = "slow: it makes and mounts disk images"]
+    fn finds_the_items_of_a_scan_on_other_file_systems() {
+        for system in ["APFS", "HFS+", "ExFAT", "MS-DOS FAT32"] {
+            let t = Temp::new(&system.replace(' ', ""));
+            let (image, mount) = (t.0.join("disk.dmg"), t.dir("mount"));
+            let hdiutil = |args: &[&str], path: &Path| {
+                assert!(Command::new("/usr/bin/hdiutil").args(args).arg(path).status().unwrap().success());
+            };
+            let attach = || {
+                hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
+                Image(mount.clone())
+            };
+            hdiutil(&["create", "-quiet", "-size", "60m", "-fs", system, "-volname", "RonusTest"], &image);
+            let disk = attach();
+            let file = t.file("mount/dir/file");
+            fs::write(mount.join("dir/empty"), "").unwrap();
+            let _ = fs::hard_link(&file, mount.join("dir/hard"));
+            symlink("file", mount.join("dir/link")).unwrap();
+            let tree = crate::scan::scan(&mount, &crate::Progress::default()).unwrap();
+            let items: Vec<_> = ["dir", "dir/file", "dir/empty", "dir/link"]
+                .iter()
+                .map(|p| tree.item(tree.find(&mount.join(p)).unwrap()))
+                .collect();
+            let check = || items.iter().for_each(|i| assert!(is_unchanged(&mount, i), "{system} {i:?}"));
+            check();
+            drop(disk);
+            let _disk = attach();
+            check();
+        }
     }
 
     /// A mounted disk image. `drop` detaches it.
@@ -395,7 +628,7 @@ mod tests {
         symlink(mount.join("kept"), &link).unwrap();
         for path in [&file, &link] {
             assert_eq!(removal_of(path, &home).unwrap(), Removal::Trash);
-            remove_with_home(path, Removal::Trash, &home).unwrap();
+            t.remove(path, Removal::Trash).unwrap();
             assert!(fs::symlink_metadata(path).is_err());
         }
         assert!(kept.exists());
@@ -405,8 +638,8 @@ mod tests {
         assert!(fs::symlink_metadata(trash.join("ronus-test-link")).unwrap().is_symlink());
         assert!(!t.allows(&trash));
         let trashed = trash.join("ronus-test-file");
-        assert!(remove_with_home(&trashed, Removal::Trash, &home).is_err());
-        remove_with_home(&trashed, Removal::Permanent, &home).unwrap();
+        assert!(t.remove(&trashed, Removal::Trash).is_err());
+        t.remove(&trashed, Removal::Permanent).unwrap();
         assert!(!trashed.exists());
     }
 }

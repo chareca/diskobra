@@ -1,6 +1,7 @@
 //! The chrome around the display: colors, type and small widgets.
 
 use super::pixels::{self, Leds};
+use super::wave;
 use eframe::egui::*;
 
 pub struct Palette {
@@ -189,9 +190,9 @@ pub enum Check {
 }
 
 /// A checkbox in a 28 pt target. `label` is for screen readers: the row shows the text.
-pub fn check(ui: &mut Ui, enabled: bool, state: Check, label: &str, rect: Rect) -> bool {
+pub fn check(ui: &mut Ui, id: Id, enabled: bool, state: Check, label: &str, rect: Rect) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let response = ui.interact(rect, ui.scope_id().with(("check", label, rect.min.y as i32)), sense);
+    let response = ui.interact(rect, id, sense);
     response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, state == Check::On, label));
     let p = palette(ui);
     let side = if response.is_pointer_button_down_on() { 13.0 } else { 15.0 };
@@ -215,7 +216,7 @@ pub fn check(ui: &mut Ui, enabled: bool, state: Check, label: &str, rect: Rect) 
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
-    response.clicked()
+    response
 }
 
 /// One line of text that ends with "…" if it is too long. The result is true if it is too long.
@@ -239,15 +240,30 @@ pub fn wordmark(ui: &mut Ui) {
     }
 }
 
-/// A row of cells: the used part of a disk glows.
+/// A row of cells: the used part of a disk has the color of the wave.
 pub fn gauge(ui: &Ui, rect: Rect, used: f32) {
     let leds = Leds::new(rect, 6.0, ui.pixels_per_point());
     let mut mesh = Mesh::default();
     let lit = (used * leds.cols as f32).round() as usize;
+    let color = wave::color(used);
     for x in 0..leds.cols {
         for y in 0..leds.rows {
-            let heat = if x < lit { 0.4 + 0.5 * (x as f32 / leds.cols as f32) } else { 0.1 };
-            leds.cell(&mut mesh, (x, y), heat, if x < lit { 1.0 } else { 0.6 });
+            let free = color.lerp_to_gamma(pixels::BLACK, 0.75);
+            let (size, color) = if x < lit { (1.0, color) } else { (0.5, free) };
+            leds.color_cell(&mut mesh, (x, y), size, color);
+        }
+    }
+    ui.painter().rect_filled(rect, 0, pixels::BLACK);
+    ui.painter().add(mesh);
+}
+
+/// The sign of an item in the list: cells with its color on the ribbon.
+pub fn swatch(ui: &Ui, rect: Rect, selected: bool, color: Color32) {
+    let leds = Leds::new(rect, 5.0, ui.pixels_per_point());
+    let mut mesh = Mesh::default();
+    for x in 0..leds.cols {
+        for y in 0..leds.rows {
+            leds.color_cell(&mut mesh, (x, y), if selected { 0.5 } else { 1.0 }, color);
         }
     }
     ui.painter().rect_filled(rect, 0, pixels::BLACK);

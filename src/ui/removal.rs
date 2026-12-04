@@ -6,17 +6,27 @@ use eframe::egui::*;
 use ronus::i18n::t;
 use ronus::remove::Removal;
 use ronus::{NodeId, Source, Tree};
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 pub struct Item {
     pub node: NodeId,
-    path: PathBuf,
-    bytes: u64,
+    found: ronus::Item,
+    pub bytes: u64,
     kind: Removal,
+    /// For a duplicate file: the copies that stay.
+    copies: Option<Copies>,
+    status: AtomicU8,
 }
+
+const WAITING: u8 = 0;
+const REMOVED: u8 = 1;
+const FAILED: u8 = 2;
+
+pub type Copies = Arc<Vec<ronus::Item>>;
 
 #[derive(Default)]
 pub enum State {
@@ -33,12 +43,12 @@ pub enum State {
     Work {
         task: Task<Vec<io::Result<()>>>,
         items: Arc<Vec<Item>>,
-        done: Vec<f64>,
     },
+    /// The cells go out, and the app reads the free space. `since` is the start of this state.
     Finish {
         items: Arc<Vec<Item>>,
         results: Vec<io::Result<()>>,
-        done: Vec<f64>,
+        since: f64,
     },
     Report {
         removed: usize,
@@ -56,34 +66,92 @@ pub enum Answer {
     Rescan,
 }
 
+impl Item {
+    pub fn is_removed(&self) -> bool {
+        self.status.load(Relaxed) == REMOVED
+    }
+
+    pub fn is_waiting(&self) -> bool {
+        self.status.load(Relaxed) == WAITING
+    }
+}
+
+/// The text next to the number of removed bytes. Items in the Trash still use their space.
+pub fn unit_text(items: &[Item]) -> &'static str {
+    let trash = items.iter().filter(|i| i.kind == Removal::Trash).count();
+    match trash {
+        0 => t("{unit} deleted"),
+        n if n == items.len() => t("{unit} moved to the Trash"),
+        _ => t("{unit} removed"),
+    }
+}
+
+/// How many items the app removed, and how many errors there are.
+pub fn status_text(items: &[Item]) -> String {
+    let removed = items.iter().filter(|i| i.is_removed()).count();
+    let errors = items.iter().filter(|i| !i.is_removed() && !i.is_waiting()).count();
+    let text = match errors {
+        0 => t("Removing: {done} of {all}"),
+        1 => t("Removing: {done} of {all}. 1 error."),
+        _ => t("Removing: {done} of {all}. {errors} errors."),
+    };
+    text.replace("{done}", &text::count(removed as u64))
+        .replace("{all}", &text::count(items.len() as u64))
+        .replace("{errors}", &text::count(errors as u64))
+}
+
 impl State {
-    pub fn check(ctx: &Context, engine: &Engine, source: &Source, tree: &Tree, nodes: &[NodeId]) -> Self {
-        let items: Vec<_> = nodes.iter().map(|&n| (n, tree.path(n), tree.size(n))).collect();
+    pub fn check(
+        ctx: &Context,
+        engine: &Engine,
+        source: &Source,
+        tree: &Tree,
+        nodes: &[NodeId],
+        copies: &HashMap<NodeId, Copies>,
+    ) -> Self {
+        let items: Vec<_> = nodes.iter().map(|&n| (n, tree.item(n), tree.size(n), copies.get(&n).cloned())).collect();
         let (removal, source) = (engine.removal, source.clone());
         Self::Check(Task::start(ctx, move |_| {
             items
                 .into_iter()
-                .map(|(node, path, bytes)| Item { node, kind: removal(&source, &path), path, bytes })
+                .map(|(node, found, bytes, copies)| Item {
+                    node,
+                    kind: removal(&source, &found.path),
+                    found,
+                    bytes,
+                    copies,
+                    status: AtomicU8::new(WAITING),
+                })
                 .collect()
         }))
     }
 
-    /// Removes the items in sequence. `Progress::files` is the number of completed items.
+    /// Removes the items in sequence.
     pub fn work(ctx: &Context, engine: &Engine, source: &Source, items: Vec<Item>) -> Self {
         let items = Arc::new(items);
-        let (remove, source, list) = (engine.remove, source.clone(), items.clone());
+        let (remove, is_unchanged) = (engine.remove, engine.is_unchanged);
+        let (source, list) = (source.clone(), items.clone());
         let task = Task::start(ctx, move |progress| {
             let mut results = Vec::new();
             for item in list.iter() {
                 if progress.cancel.load(Relaxed) {
                     break;
                 }
-                results.push(remove(&source, &item.path, item.kind));
-                progress.files.fetch_add(1, Relaxed);
+                // The search for duplicates can be old.
+                let safe = item.copies.as_ref().is_none_or(|c| c.iter().any(|copy| is_unchanged(&source, copy)));
+                let result = if safe {
+                    remove(&source, &item.found, item.kind)
+                } else {
+                    let reason = "RonusDisk did not find an unchanged copy of this file. Thus it kept this copy.";
+                    ronus::log::event("remove_duplicate", &item.found.path.to_string_lossy(), "refused", reason);
+                    Err(io::Error::other(reason))
+                };
+                item.status.store(if result.is_ok() { REMOVED } else { FAILED }, Relaxed);
+                results.push(result);
             }
             results
         });
-        Self::Work { task, items, done: Vec::new() }
+        Self::Work { task, items }
     }
 
     /// The results after a panic: nobody knows which items are complete.
@@ -92,17 +160,21 @@ impl State {
         items.iter().map(|_| error()).collect()
     }
 
+    /// The tree does not agree with the disk.
+    pub fn is_removing(&self) -> bool {
+        matches!(self, Self::Work { .. } | Self::Finish { .. })
+    }
+
     pub fn is_busy(&self) -> bool {
         !matches!(self, Self::Idle)
     }
 
-    /// The items of which the cells cool down, and the time of their removal.
-    pub fn cooling(&self) -> impl Iterator<Item = (NodeId, f64)> {
-        let (items, done) = match self {
-            Self::Work { items, done, .. } | Self::Finish { items, done, .. } => (&items[..], &done[..]),
-            _ => (&[][..], &[][..]),
-        };
-        items.iter().map(|i| i.node).zip(done.iter().copied())
+    /// The items of a removal in progress.
+    pub fn items(&self) -> &[Item] {
+        match self {
+            Self::Work { items, .. } | Self::Finish { items, .. } => items,
+            _ => &[],
+        }
     }
 
     pub fn report(items: &[Item], results: Vec<io::Result<()>>) -> Self {
@@ -115,7 +187,7 @@ impl State {
                     bytes += item.bytes;
                     trashed += if item.kind == Removal::Trash { item.bytes } else { 0 };
                 }
-                Err(error) => errors.push((item.path.clone(), failure(&error))),
+                Err(error) => errors.push((item.found.path.clone(), failure(&error))),
             }
         }
         Self::Report { removed, bytes, trashed, stopped, errors }
@@ -145,18 +217,18 @@ fn part(ui: &mut Ui, items: &[Item], kind: Removal, title: &str, note: &str) -> 
         area.show_rows(ui, height, part.len(), |ui, range| {
             for item in &part[range] {
                 let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-                let path = text::safe(&item.path);
+                let path = text::safe(&item.found.path);
                 row.widget_info(|| {
                     WidgetInfo::labeled(Role::Label, true, format!("{path}, {}", text::size(item.bytes)))
                 });
                 let size = theme::line(ui, &text::size(item.bytes), TextStyle::Small, p.weak, 90.0);
                 // The name is first, because the end of a long path is not visible.
                 let width = rect.width() - size.size().x - 12.0;
-                let name = text::safe(item.path.file_name().unwrap_or(item.path.as_os_str()));
+                let name = text::safe(item.found.path.file_name().unwrap_or(item.found.path.as_os_str()));
                 let name = theme::line(ui, &name, TextStyle::Small, p.text, width);
                 let rest = width - name.size().x - 8.0;
                 ui.painter().galley(pos2(rect.right() - size.size().x, rect.top()), size, p.weak);
-                if let Some(parent) = item.path.parent().filter(|_| rest > 40.0) {
+                if let Some(parent) = item.found.path.parent().filter(|_| rest > 40.0) {
                     let parent = theme::line(ui, &text::safe(parent), TextStyle::Small, p.weak, rest);
                     ui.painter().galley(pos2(rect.left() + name.size().x + 8.0, rect.top()), parent, p.weak);
                 }
@@ -168,21 +240,23 @@ fn part(ui: &mut Ui, items: &[Item], kind: Removal, title: &str, note: &str) -> 
     part.len()
 }
 
-fn dialog<R>(ctx: &Context, content: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+fn dialog<R>(ctx: &Context, dark: u8, content: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let frame = Frame::popup(&ctx.global_style()).inner_margin(22);
-    let modal =
-        Modal::new(Id::unique("removal")).frame(frame).backdrop_color(Color32::from_black_alpha(150)).show(ctx, |ui| {
+    let modal = Modal::new(Id::unique("removal")).frame(frame).backdrop_color(Color32::from_black_alpha(dark)).show(
+        ctx,
+        |ui| {
             ui.set_width((ctx.content_rect().width() - 90.0).min(520.0));
             let area = ScrollArea::vertical().id_salt("dialog").max_height(ctx.content_rect().height() - 90.0);
             // The margin is for the focus rings.
             area.content_margin(4).show(ui, content).inner
-        });
+        },
+    );
     let close = modal.should_close();
     (modal.inner, close)
 }
 
 pub fn confirm(ctx: &Context, items: &[Item], last_copies: usize, accepted: &mut bool, shown: &mut bool) -> Answer {
-    let (answer, close) = dialog(ctx, |ui| {
+    let (answer, close) = dialog(ctx, 150, |ui| {
         let bytes = items.iter().map(|i| i.bytes).sum();
         let title = if items.len() == 1 { t("Remove 1 item, {size}?") } else { t("Remove {n} items, {size}?") };
         ui.heading(title.replace("{n}", &text::count(items.len() as u64)).replace("{size}", &text::size(bytes)));
@@ -245,7 +319,7 @@ pub fn confirm(ctx: &Context, items: &[Item], last_copies: usize, accepted: &mut
 
 pub fn report(ctx: &Context, state: &State) -> Answer {
     let State::Report { removed, bytes, trashed, stopped, errors } = state else { return Answer::Nothing };
-    let (answer, close) = dialog(ctx, |ui| {
+    let (answer, close) = dialog(ctx, 70, |ui| {
         let p = theme::palette(ui);
         let title = match removed {
             0 => t("Nothing was removed").into(),

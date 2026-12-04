@@ -1,8 +1,10 @@
 //! The first screen: the user selects what to scan.
 
-use super::display::{Look, Motion, Ribbon, caption};
+use super::display::{Motion, caption};
+use super::pixels::BLACK;
 use super::task::Lazy;
-use super::{Action, Engine, Target, Task, View, failure, text, theme};
+use super::wave::Wave;
+use super::{Action, DIGITS, Engine, Target, Task, View, failure, root, text, theme, used};
 use eframe::egui::*;
 use ronus::Source;
 use ronus::i18n::t;
@@ -12,6 +14,8 @@ use std::path::PathBuf;
 
 pub struct Start {
     local: Lazy<Vec<Volume>>,
+    /// The last volumes, also while the app reads them again.
+    known: Vec<Volume>,
     remote: Vec<(Host, Vec<Volume>)>,
     connecting: Option<(Host, Task<std::io::Result<Vec<Volume>>>)>,
     selected: usize,
@@ -21,14 +25,13 @@ pub struct Start {
     host_error: Option<String>,
     pub hosts: Vec<String>,
     pub error: Option<String>,
-    ribbon: Ribbon,
-    shown: Option<(u64, u64)>,
 }
 
 impl Start {
     pub fn new(ctx: &Context, engine: &Engine, hosts: Vec<String>) -> Self {
         let mut start = Self {
             local: Lazy::Idle,
+            known: Vec::new(),
             remote: Vec::new(),
             connecting: None,
             selected: 0,
@@ -38,8 +41,6 @@ impl Start {
             host_error: None,
             hosts,
             error: None,
-            ribbon: Ribbon::default(),
-            shown: None,
         };
         start.refresh(ctx, engine);
         start
@@ -49,15 +50,12 @@ impl Start {
     pub fn refresh(&mut self, ctx: &Context, engine: &Engine) {
         let volumes = engine.volumes;
         self.local = Lazy::Loading(Task::start(ctx, move |_| volumes()));
-        self.shown = None;
     }
 
     fn disks(&self) -> Vec<(Target, Volume)> {
         let local = self
-            .local
-            .ready()
-            .into_iter()
-            .flatten()
+            .known
+            .iter()
             .map(|v| (Target { name: text::safe(&v.name), source: Source::Local(v.path.clone()) }, v.clone()));
         let remote = self.remote.iter().flat_map(|(host, volumes)| {
             volumes.iter().map(move |v| {
@@ -70,29 +68,58 @@ impl Start {
         local.chain(remote).collect()
     }
 
-    pub fn show(&mut self, ui: &mut Ui, engine: &Engine, motion: Motion) -> Option<Action> {
-        self.local.poll();
+    pub fn poll(&mut self) {
+        if self.local.poll()
+            && let Some(volumes) = self.local.ready()
+        {
+            self.known = volumes.clone();
+        }
         self.poll_connection();
+    }
+
+    pub fn selected_disk(&self) -> Option<Volume> {
+        self.disks().into_iter().nth(self.selected).map(|(_, disk)| disk)
+    }
+
+    /// The disk that contains the source.
+    pub fn disk_of(&self, source: &Source) -> Option<Volume> {
+        let volumes = match source {
+            Source::Local(_) => &self.known,
+            Source::Remote(host, _) => &self.remote.iter().find(|(h, _)| h == host)?.1,
+        };
+        let around = volumes.iter().filter(|v| root(source).starts_with(&v.path));
+        around.max_by_key(|v| v.path.as_os_str().len()).cloned()
+    }
+
+    /// Reads the free space again.
+    pub fn refresh_disk(&mut self, ctx: &Context, engine: &Engine, source: &Source) {
+        match source {
+            Source::Local(_) => self.refresh(ctx, engine),
+            Source::Remote(host, _) if self.connecting.is_none() => self.connect(ctx, engine, host.as_str()),
+            Source::Remote(..) => {}
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, engine: &Engine, motion: Motion, wave: &mut Wave) -> Option<Action> {
         let disks = self.disks();
         self.selected = self.selected.min(disks.len().saturating_sub(1));
-        let (display, mut side) = super::panes(ui);
+        let (display, side) = super::panes(ui.max_rect());
+        ui.painter().rect_filled(display, 0, BLACK);
         if let Some((target, disk)) = disks.get(self.selected) {
-            let used = disk.total.saturating_sub(disk.free);
-            if self.shown != Some((used, disk.free)) {
-                self.shown = Some((used, disk.free));
-                self.ribbon.set(vec![used, disk.free], true);
-            }
-            let look = |part| if part == 0 { Look::Lit } else { Look::Off };
-            self.ribbon.show(ui, super::ribbon_rect(display), motion, None, look);
+            let slot = ui.painter().add(Shape::Noop);
             let (number, unit) = text::size_parts(disk.free);
             let unit = t("{unit} free").replace("{unit}", unit);
             let detail = t("{used} of {total} used on {disk}")
-                .replace("{used}", &text::size(used))
+                .replace("{used}", &text::size(used(disk)))
                 .replace("{total}", &text::size(disk.total))
                 .replace("{disk}", &target.name);
-            caption(ui, display.left_bottom() + vec2(28.0, -24.0), display.width() - 56.0, &number, &unit, &detail);
+            let pitch = if display.height() > 400.0 { 9.0 } else { 6.0 };
+            let text = caption(ui, display, pitch, DIGITS, &number, &unit, &detail);
+            wave.paint(ui, slot, display, &[text], 1.0, motion);
         }
-        ScrollArea::vertical().auto_shrink(false).show(&mut side, |ui| self.chrome(ui, engine, &disks)).inner
+        super::chrome(ui, side, 0.0, |ui| {
+            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.chrome(ui, engine, &disks)).inner
+        })
     }
 
     fn chrome(&mut self, ui: &mut Ui, engine: &Engine, disks: &[(Target, Volume)]) -> Option<Action> {
@@ -269,7 +296,7 @@ fn disk_row(ui: &mut Ui, selected: bool, target: &Target, disk: &Volume) -> bool
     let right = pos2(inner.right() - free.size().x, inner.top() + 1.0);
     ui.painter().galley(inner.min, name, p.text);
     ui.painter().galley(right, free, p.weak);
-    let used = disk.total.saturating_sub(disk.free) as f32 / disk.total.max(1) as f32;
+    let used = used(disk) as f32 / disk.total.max(1) as f32;
     theme::gauge(ui, Rect::from_min_max(pos2(inner.left(), inner.bottom() - 13.0), inner.max), used);
     theme::focus_ring(ui, &response);
     response.on_hover_text(format!("{} · {}", kind(disk.kind), text::safe(&disk.path))).clicked()

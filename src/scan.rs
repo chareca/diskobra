@@ -189,7 +189,9 @@ impl Scan<'_> {
             let is_mount = mounts.iter().any(|m| m.as_os_str().is_empty());
             let counted = meta.links < 2 || meta.is_dir || state.links.insert(meta.id);
             let size = if counted { meta.size } else { 0 };
-            let node = state.tree.push(job.node, &Entry { name, size, modified: meta.modified, is_dir: meta.is_dir });
+            let node = state
+                .tree
+                .push(job.node, &Entry { name, size, modified: meta.modified, inode: meta.id, is_dir: meta.is_dir });
             if !meta.is_dir {
                 files += 1;
                 bytes += size;

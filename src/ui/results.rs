@@ -1,15 +1,16 @@
 //! The views of a scan. All of them have the same structure: a ribbon, and a list with the same items.
 
-use super::display::{Look, Motion, Ribbon, caption, heat_at};
+use super::display::{Look, Motion, Ribbon, Snake, caption};
 use super::removal::{self, Answer, State};
 use super::selection::Selection;
 use super::task::Lazy;
 use super::theme::{self, Check};
+use super::wave::Wave;
 use super::{Action, Engine, InstalledApp, Target, Task, pixels, text};
-use eframe::egui::*;
+use eframe::egui::{self, *};
 use ronus::i18n::t;
 use ronus::{Group, NodeId, Source, Tree};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -53,7 +54,7 @@ struct Block {
     part: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Row {
     /// The start of the items that the user must examine.
     Doubtful,
@@ -62,15 +63,26 @@ enum Row {
 }
 
 enum Event {
-    Select(Vec<NodeId>, bool),
+    Select(Vec<NodeId>, bool, Row),
+    /// Selects all the rows from the last selected row to this row.
+    Range(Row),
     Enter(NodeId),
     Fold(usize),
     Finder(NodeId),
 }
 
+/// What the visible rows tell to the list.
+#[derive(Default)]
+struct Output {
+    events: Vec<Event>,
+    hot: Option<usize>,
+    /// The row with the keyboard focus.
+    focus: Option<Row>,
+}
+
 pub struct Results {
     engine: Engine,
-    target: Target,
+    pub target: Target,
     tree: Arc<Tree>,
     denied: u64,
     view: View,
@@ -94,19 +106,32 @@ pub struct Results {
     ribbon: Ribbon,
     /// For each part of the ribbon: the block, and the node if the block is a plain list.
     parts: Vec<(usize, Option<NodeId>)>,
-    /// The start of each part, from the head (0) to the tail (1).
-    ways: Vec<f32>,
     selected: Vec<bool>,
+    /// The part below the pointer, in the list or on the ribbon.
     hot: Option<usize>,
+    over: Option<usize>,
     reset_scroll: bool,
+    /// The last row that the user selected, for a range.
+    anchor: Option<Row>,
+    /// The row with the keyboard focus.
+    focus: Option<Row>,
+    /// The removed bytes that the display shows.
+    counter: f64,
+    /// The snake of the scan, until it is in its place.
+    intro: Option<(Snake, Option<f64>)>,
 }
 
 const AGES: [(&str, i64); 4] = [("Any age", 0), ("Over 6 months", 182), ("Over 1 year", 365), ("Over 2 years", 730)];
 const LARGE_FILES: usize = 500;
-const COOL_SECONDS: f64 = 0.8;
+/// The time to read the free space and to show the new level, before the report.
+const LEVEL_SECONDS: f64 = 1.0;
+/// The steps of the first picture: the snake leaves, the chrome comes in, and the snake coils.
+const LEAVE: f32 = 0.32;
+const PANEL: f32 = 0.5;
+const COIL: f32 = 0.76;
 
 impl Results {
-    pub fn new(engine: &Engine, target: Target, tree: Tree, denied: u64, view: View) -> Self {
+    pub fn new(engine: &Engine, target: Target, tree: Tree, denied: u64, view: View, snake: Snake) -> Self {
         let mut results = Self {
             engine: engine.clone(),
             target,
@@ -128,10 +153,14 @@ impl Results {
             folded: HashSet::new(),
             ribbon: Ribbon::default(),
             parts: Vec::new(),
-            ways: Vec::new(),
             selected: Vec::new(),
             hot: None,
+            over: None,
             reset_scroll: false,
+            anchor: None,
+            focus: None,
+            counter: 0.0,
+            intro: Some((snake, None)),
         };
         results.rebuild(true);
         results
@@ -174,11 +203,15 @@ impl Results {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &Context) {
         let found = self.duplicates.poll();
         if found {
             // The user can have selected all the copies before the search.
             self.select(&[], true);
+            // The dialog must show the new selection.
+            if matches!(self.removal, State::Check(_) | State::Confirm { .. }) {
+                self.check_removal(ctx);
+            }
         }
         let others = [self.cleanup.poll(), self.large.poll(), self.apps.poll(), self.leftovers.poll()];
         if found || others.contains(&true) {
@@ -254,6 +287,10 @@ impl Results {
         }
 
         let plain = blocks.first().is_some_and(|b| b.title.is_empty());
+        if plain {
+            // A removal can change the order of a search result.
+            blocks[0].nodes.sort_by_key(|&n| std::cmp::Reverse(tree.size(n)));
+        }
         self.parts = if plain {
             blocks[0].nodes.iter().map(|&n| (0, Some(n))).collect()
         } else {
@@ -265,18 +302,9 @@ impl Results {
             order.into_iter().map(|b| (b, None)).collect()
         };
         let weights: Vec<_> = self.parts.iter().map(|&(b, n)| n.map_or(blocks[b].bytes, |n| tree.size(n))).collect();
-        let total = weights.iter().sum::<u64>().max(1) as f64;
-        let mut sum = 0;
-        self.ways = weights
-            .iter()
-            .map(|w| {
-                sum += w;
-                ((sum - w) as f64 / total) as f32
-            })
-            .collect();
         self.blocks = blocks;
         self.ribbon.set(weights, grow);
-        self.hot = None;
+        (self.hot, self.anchor, self.focus) = (None, None, None);
         self.reset_scroll |= grow;
         self.layout();
         self.mark();
@@ -359,13 +387,34 @@ impl Results {
         self.rebuild(true);
     }
 
-    pub fn show(&mut self, ui: &mut Ui, motion: Motion) -> Option<Action> {
-        self.poll();
-        self.load(ui.ctx());
+    pub fn show(&mut self, ui: &mut Ui, motion: Motion, wave: &mut Wave) -> Option<Action> {
+        self.poll(ui.ctx());
+        // A search keeps the tree, and the end of a removal must change it.
+        if !self.removal.is_removing() {
+            self.load(ui.ctx());
+        }
         let mut action = self.remove(ui.ctx(), motion);
-        let (display, mut side) = super::panes(ui);
-        self.show_display(ui, display, motion);
-        action = self.chrome(&mut side).or(action);
+
+        let all = ui.max_rect();
+        let (display, side) = super::panes(all);
+        let time = self.intro_time(ui, motion);
+        let rest = |start: f32, length: f32| time.map_or(0.0, |time| (1.0 - (time - start) / length).clamp(0.0, 1.0));
+        let panel = rest(LEAVE * 0.6, PANEL).powi(3);
+        // The snake starts slowly, so that it stays behind the chrome.
+        let coil = rest(LEAVE, COIL);
+        let coil = if coil > 0.5 { 1.0 - 2.0 * (1.0 - coil).powi(2) } else { 2.0 * coil * coil };
+        ui.painter().rect_filled(all, 0, pixels::BLACK);
+        let slot = ui.painter().add(Shape::Noop);
+        let text = self.show_display(ui, display, motion, coil);
+        // While the chrome comes in, the display is as large as during the scan.
+        let back = display.union(side.with_min_x(side.right() - side.width() * panel.signum()));
+        let back = if panel > 0.0 { back } else { display };
+        wave.paint(ui, slot, back, &[text], super::BEHIND, motion);
+        if let (Some(time), Some((snake, _))) = (time.filter(|&t| t < LEAVE), &self.intro) {
+            snake.show(ui, super::snake_rect(all), motion, time);
+        }
+        let shift = -panel * (side.right() - all.left());
+        action = super::chrome(ui, side, shift, |ui| self.chrome(ui)).or(action);
 
         let up = ui.input(|i| i.key_pressed(Key::Backspace) || (i.modifiers.command && i.key_pressed(Key::ArrowUp)));
         if let Some(parent) =
@@ -376,23 +425,58 @@ impl Results {
         action
     }
 
-    fn show_display(&mut self, ui: &Ui, display: Rect, motion: Motion) {
-        let cooling: Vec<_> = self.removal.cooling().collect();
-        let cool = |part: usize| {
-            let (block, node) = self.parts[part];
-            let nodes = node.as_ref().map_or(&self.blocks[block].nodes[..], std::slice::from_ref);
-            let last = nodes.iter().filter_map(|n| cooling.iter().find(|(c, _)| c == n).map(|c| c.1));
-            last.reduce(f64::max).map(|time| ((motion.now - time) / COOL_SECONDS).clamp(0.0, 1.0) as f32)
-        };
-        let selected = &self.selected;
-        let rect = super::ribbon_rect(display);
-        let hover = self.ribbon.show(ui, rect, motion, self.hot, |part| match selected.get(part) {
-            Some(true) => cool(part).map_or(Look::Selected, Look::Cooling),
-            _ => Look::Lit,
+    /// The time since the end of the scan, while the first picture moves. Each click and each key ends it.
+    fn intro_time(&mut self, ui: &Ui, motion: Motion) -> Option<f32> {
+        let (_, start) = self.intro.as_mut()?;
+        let time = (motion.now - *start.get_or_insert(motion.now)) as f32;
+        let skip = ui.input(|i| {
+            let act = |e: &egui::Event| {
+                matches!(e, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. })
+            };
+            i.events.iter().any(act)
         });
-        if !cooling.is_empty() && !motion.still {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        if skip || motion.still || time >= LEAVE + COIL {
+            self.intro = None;
+            return None;
         }
+        ui.ctx().request_repaint();
+        Some(time)
+    }
+
+    /// The state of a part of the ribbon. Each node is in the list of removed items, or a folder around it is.
+    fn look(&self, part: usize, items: &HashMap<NodeId, &removal::Item>, now: Option<NodeId>) -> Look {
+        if !self.selected.get(part).copied().unwrap_or(false) && items.is_empty() {
+            return Look::Lit;
+        }
+        let (block, node) = self.parts[part];
+        let nodes = node.as_ref().map_or(&self.blocks[block].nodes[..], std::slice::from_ref);
+        let item = |n: NodeId| std::iter::successors(Some(n), |&n| self.tree.parent(n)).find_map(|n| items.get(&n));
+        let found: Vec<_> = nodes.iter().filter_map(|&n| item(n).map(|item| (n, item))).collect();
+        if found.is_empty() {
+            return if self.selected.get(part) == Some(&true) { Look::Selected } else { Look::Lit };
+        }
+        let bytes = |removed: bool| -> u64 {
+            found.iter().filter(|(_, i)| !removed || i.is_removed()).map(|&(n, _)| self.tree.size(n)).sum()
+        };
+        let all = nodes.iter().map(|&n| self.tree.size(n)).sum::<u64>().max(1);
+        Look::Removing {
+            done: (bytes(true) as f64 / all as f64) as f32,
+            now: found.iter().any(|(_, i)| Some(i.node) == now),
+        }
+    }
+
+    /// Draws the ribbon and its text. The result is the place of the text.
+    fn show_display(&mut self, ui: &Ui, display: Rect, motion: Motion, coil: f32) -> Rect {
+        let items: HashMap<_, _> = self.removal.items().iter().map(|i| (i.node, i)).collect();
+        let now = self.removal.items().iter().find(|i| i.is_waiting()).map(|i| i.node);
+        let removed: u64 = items.values().filter(|i| i.is_removed()).map(|i| i.bytes).sum();
+        let mut ribbon = std::mem::take(&mut self.ribbon);
+        ribbon.removing = !items.is_empty();
+        let rect = Rect::from_min_max(display.min + vec2(0.0, 32.0), display.max - vec2(0.0, 84.0));
+        let hot = self.hot.map(|hot| hot.min(ribbon.parts()));
+        let hover = ribbon.show(ui, rect, motion, hot, coil, |part| self.look(part, &items, now));
+        self.ribbon = ribbon;
+        self.over = hover;
 
         let hit = ui.interact(rect, Id::unique("ribbon"), Sense::CLICK);
         let part = hover.or(self.hot);
@@ -410,10 +494,29 @@ impl Results {
             }
             None => (total, if self.view == View::Map { self.name(self.dir) } else { self.view.title().into() }),
         };
-        let (number, unit) = text::size_parts(bytes);
-        hit.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}, {number} {unit}")));
-        caption(ui, display.left_bottom() + vec2(28.0, -24.0), display.width() - 56.0, &number, unit, &label);
+        let text = if self.removal.is_removing() {
+            // The number runs up to the real number.
+            let speed = if motion.still { 1.0 } else { 1.0 - (-motion.dt as f64 * 7.0).exp() };
+            self.counter += (removed as f64 - self.counter) * speed;
+            if removed as f64 - self.counter < 1e6 {
+                self.counter = removed as f64;
+            }
+            let (number, unit) = text::size_parts(self.counter as u64);
+            let unit = removal::unit_text(self.removal.items()).replace("{unit}", unit);
+            let status = removal::status_text(self.removal.items());
+            caption(ui, display, 6.0, super::DIGITS, &number, &unit, &status)
+        } else {
+            self.counter = 0.0;
+            let (number, unit) = text::size_parts(bytes);
+            hit.widget_info(|| WidgetInfo::labeled(Role::Image, true, format!("{label}, {number} {unit}")));
+            let color = part.map_or(super::DIGITS, |part| self.ribbon.color(part));
+            caption(ui, display, 4.0, color, &number, unit, &label)
+        };
+        self.click_ribbon(ui, hover, hit.clicked());
+        text
+    }
 
+    fn click_ribbon(&mut self, ui: &Ui, hover: Option<usize>, clicked: bool) {
         let Some(&(block, node)) = hover.filter(|&p| p < self.ribbon.parts()).and_then(|p| self.parts.get(p)) else {
             return;
         };
@@ -421,7 +524,7 @@ impl Results {
         if opens {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        if hit.clicked() && opens && !self.removal.is_busy() {
+        if clicked && opens && !self.removal.is_busy() {
             match node {
                 Some(node) => self.enter(node),
                 None => self.fold(block),
@@ -657,14 +760,15 @@ impl Results {
 
     fn list(&mut self, ui: &mut Ui, busy: bool) {
         if self.rows.is_empty() {
-            return self.empty(ui);
+            ui.add_enabled_ui(!busy, |ui| self.empty(ui));
+            return;
         }
         let mut area = ScrollArea::vertical().id_salt(self.view as u8).auto_shrink(false);
         if std::mem::take(&mut self.reset_scroll) {
             area = area.vertical_scroll_offset(0.0);
         }
-        let mut events = Vec::new();
-        let mut hot = None;
+        self.extend(ui);
+        let mut out = Output::default();
         area.show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let width = ui.available_width() - 8.0;
@@ -675,22 +779,79 @@ impl Results {
                 // More rows than the visible ones, so that the Tab key can go to the next row.
                 if top + height > viewport.top() - 100.0 && top < viewport.bottom() + 100.0 {
                     let rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, height));
-                    ui.push_id(i, |ui| self.row(ui, rect, row, busy, &mut events, &mut hot));
+                    ui.push_id(i, |ui| self.row(ui, rect, row, busy, &mut out));
                 }
                 top += height;
             }
             ui.set_height(top);
         });
-        if hot != self.hot {
-            self.hot = hot;
+        self.focus = out.focus;
+        if out.hot != self.hot {
+            self.hot = out.hot;
             ui.ctx().request_repaint();
         }
-        for event in events {
+        for event in out.events {
             match event {
-                Event::Select(nodes, on) => self.select(&nodes, on),
+                Event::Select(nodes, on, row) => {
+                    self.anchor = Some(row);
+                    self.select(&nodes, on);
+                }
+                Event::Range(row) => self.select_range(row),
                 Event::Enter(dir) => self.enter(dir),
                 Event::Fold(block) => self.fold(block),
                 Event::Finder(node) => self.reveal(node),
+            }
+        }
+    }
+
+    /// Selects the rows between the last selected row and this row. A range stays in its block, or between blocks that
+    /// have a checkbox. If it cannot, only this row becomes selected.
+    fn select_range(&mut self, row: Row) {
+        let same = |other: Row| match (row, other) {
+            (Row::Item(a, _), Row::Item(b, _)) => a == b,
+            (Row::Title(a), Row::Title(b)) => {
+                let (a, b) = (&self.blocks[a], &self.blocks[b]);
+                a.certain && b.certain && a.parent == b.parent
+            }
+            _ => false,
+        };
+        let place = |row: Row| self.rows.iter().position(|&r| r == row);
+        let anchor = self.anchor.filter(|&a| same(a) && place(a).is_some()).unwrap_or(row);
+        let (Some(from), Some(to)) = (place(anchor), place(row)) else { return };
+        let rows = self.rows[from.min(to)..=from.max(to)].iter().copied().filter(|&r| same(r));
+        let nodes: Vec<_> = rows
+            .flat_map(|row| match row {
+                Row::Item(_, node) => vec![node],
+                Row::Title(block) => self.members(block),
+                Row::Doubtful => Vec::new(),
+            })
+            .filter(|&n| !self.selection.inherits(&self.tree, n))
+            .collect();
+        self.anchor = Some(anchor);
+        self.select(&nodes, true);
+    }
+
+    /// Shift and an arrow key: the next row of the same type becomes selected, and gets the focus.
+    fn extend(&mut self, ui: &Ui) {
+        let step = ui.input(|i| {
+            let key = |key| i.modifiers.shift && i.key_pressed(key);
+            key(Key::ArrowDown) as isize - key(Key::ArrowUp) as isize
+        });
+        let Some(row) = self.focus.filter(|_| step != 0) else { return };
+        let Some(mut i) = self.rows.iter().position(|&r| r == row) else { return };
+        self.anchor = self.anchor.or(Some(row));
+        while let Some(&next) = i.checked_add_signed(step).and_then(|i| self.rows.get(i)) {
+            i = i.saturating_add_signed(step);
+            let fits = match (row, next) {
+                (Row::Item(a, _), Row::Item(b, _)) => a == b,
+                (Row::Title(_), Row::Title(b)) => self.blocks[b].certain,
+                _ => false,
+            };
+            if fits {
+                self.select_range(next);
+                ui.ctx().memory_mut(|m| m.request_focus(check_id(next)));
+                self.focus = Some(next);
+                return;
             }
         }
     }
@@ -711,7 +872,7 @@ impl Results {
             .collect()
     }
 
-    fn row(&self, ui: &mut Ui, rect: Rect, row: Row, busy: bool, events: &mut Vec<Event>, hot: &mut Option<usize>) {
+    fn row(&self, ui: &mut Ui, rect: Rect, row: Row, busy: bool, out: &mut Output) {
         let p = theme::palette(ui);
         match row {
             Row::Doubtful => {
@@ -724,20 +885,12 @@ impl Results {
                 ui.interact(rect, ui.scope_id(), Sense::hover())
                     .widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
             }
-            Row::Title(block) => self.title_row(ui, rect, block, busy, events, hot),
-            Row::Item(block, node) => self.item_row(ui, rect, (block, node), busy, events, hot),
+            Row::Title(block) => self.title_row(ui, rect, block, busy, out),
+            Row::Item(block, node) => self.item_row(ui, rect, (block, node), busy, out),
         }
     }
 
-    fn title_row(
-        &self,
-        ui: &mut Ui,
-        rect: Rect,
-        block: usize,
-        busy: bool,
-        events: &mut Vec<Event>,
-        hot: &mut Option<usize>,
-    ) {
+    fn title_row(&self, ui: &mut Ui, rect: Rect, block: usize, busy: bool, out: &mut Output) {
         let p = theme::palette(ui);
         let b = &self.blocks[block];
         let indent = if b.parent.is_some() { 28.0 } else { 0.0 };
@@ -759,12 +912,19 @@ impl Results {
             info.selected = Some(open);
             info
         });
-        if response.hovered() || response.has_focus() {
+        let active = response.hovered() || response.has_focus();
+        if active || b.part.is_some_and(|part| self.over == Some(part)) {
             ui.painter().rect_filled(rect, 2, p.hover);
-            *hot = b.part.or(*hot);
         }
+        if active {
+            out.hot = b.part;
+        }
+        let shift = ui.input(|i| i.modifiers.shift);
         if response.clicked() {
-            events.push(Event::Fold(block));
+            out.events.push(if shift && b.certain { Event::Range(Row::Title(block)) } else { Event::Fold(block) });
+        }
+        if response.has_focus() {
+            out.focus = Some(Row::Title(block));
         }
         if response.gained_focus() {
             response.scroll_to_me(None);
@@ -780,14 +940,22 @@ impl Results {
             };
             let label = t("Select {name}, {size}").replace("{size}", &size).replace("{name}", &b.title);
             let square = Rect::from_min_size(rect.min + vec2(0.0, 4.0), vec2(28.0, 28.0));
-            if theme::check(ui, !busy, state, &label, square) {
+            let check = theme::check(ui, check_id(Row::Title(block)), !busy, state, &label, square);
+            if check.has_focus() {
+                out.focus = Some(Row::Title(block));
+            }
+            if check.clicked() && shift {
+                out.events.push(Event::Range(Row::Title(block)));
+            } else if check.clicked() {
                 let nodes = if state == Check::On { b.nodes.iter().copied().chain(members).collect() } else { members };
-                events.push(Event::Select(nodes, state != Check::On));
+                out.events.push(Event::Select(nodes, state != Check::On, Row::Title(block)));
             }
         }
         let x = rect.left() + 36.0;
-        swatch(ui, pos2(x, rect.top() + 14.0), b.part.map_or(1.0, |part| self.ways[part]), b.part.is_some());
-        let x = if b.part.is_some() { x + 18.0 } else { x };
+        if let Some(part) = b.part {
+            self.swatch(ui, pos2(x, rect.top() + 6.0), rect.height() - 12.0, part);
+        }
+        let x = if b.part.is_some() { x + SWATCH + 12.0 } else { x };
         let right = numbers(ui, rect.right_top() + vec2(0.0, 10.0), &size);
         let count = theme::line(ui, &count, TextStyle::Small, p.weak, 120.0);
         let count_x = right - count.size().x - 12.0;
@@ -804,21 +972,13 @@ impl Results {
         ui.painter().galley(pos2(x + 14.0, rect.top() + 9.0), title, p.text);
         if !b.note.is_empty() {
             let text = note(ui, &b.note, rect.width() + indent);
-            ui.painter().galley(pos2(rect.left() + 36.0, rect.top() + 31.0), text, p.weak);
+            ui.painter().galley(pos2(x, rect.top() + 31.0), text, p.weak);
         }
         theme::focus_ring(ui, &response);
         response.on_hover_cursor(CursorIcon::PointingHand);
     }
 
-    fn item_row(
-        &self,
-        ui: &mut Ui,
-        rect: Rect,
-        (block, node): (usize, NodeId),
-        busy: bool,
-        events: &mut Vec<Event>,
-        hot: &mut Option<usize>,
-    ) {
+    fn item_row(&self, ui: &mut Ui, rect: Rect, (block, node): (usize, NodeId), busy: bool, out: &mut Output) {
         let p = theme::palette(ui);
         let b = &self.blocks[block];
         let plain = b.title.is_empty();
@@ -837,18 +997,29 @@ impl Results {
         let size = text::size(self.tree.size(node));
         let is_dir = self.tree.is_dir(node);
 
+        let part = if plain { self.parts.iter().position(|&(_, n)| n == Some(node)) } else { b.part };
+        let row = Row::Item(block, node);
         let target = rect.with_min_x(rect.left() + 30.0);
         let acts = !busy && (is_dir || self.is_local());
         let response =
-            ui.interact(target, ui.scope_id().with("open"), if acts { Sense::click() } else { Sense::hover() });
+            ui.interact(target, ui.scope_id().with("open"), if busy { Sense::hover() } else { Sense::click() });
         response.widget_info(|| WidgetInfo::labeled(Role::Button, acts, format!("{name}, {size}")));
-        // ponytail: linear search, only for the row below the pointer.
-        if response.hovered() || response.has_focus() {
+        let active = response.hovered() || response.has_focus();
+        let over = plain && self.over.is_some_and(|over| part.is_some_and(|p| p.min(self.ribbon.parts()) == over));
+        if active || over {
             ui.painter().rect_filled(rect, 2, p.hover);
-            *hot = if plain { self.parts.iter().position(|&(_, n)| n == Some(node)) } else { b.part };
         }
+        if active {
+            out.hot = part;
+        }
+        let shift = ui.input(|i| i.modifiers.shift);
         if response.clicked() {
-            events.push(if is_dir { Event::Enter(node) } else { Event::Finder(node) });
+            match () {
+                _ if shift => out.events.push(Event::Range(row)),
+                _ if is_dir => out.events.push(Event::Enter(node)),
+                _ if acts => out.events.push(Event::Finder(node)),
+                _ => {}
+            }
         }
         if response.gained_focus() {
             response.scroll_to_me(None);
@@ -862,17 +1033,18 @@ impl Results {
         let square = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(28.0, 28.0));
         let label = t("Select {name}, {size}").replace("{size}", &size).replace("{name}", &name);
         let state = if covered { Check::On } else { Check::Off };
-        if theme::check(ui, !busy && !inherited && !last, state, &label, square) {
-            events.push(Event::Select(vec![node], !covered));
+        let check = theme::check(ui, check_id(row), !busy && !inherited && !last, state, &label, square);
+        if check.clicked() {
+            out.events.push(if shift { Event::Range(row) } else { Event::Select(vec![node], !covered, row) });
+        }
+        if response.has_focus() || check.has_focus() {
+            out.focus = Some(row);
         }
 
         let mut x = rect.left() + 36.0;
-        if plain {
-            let way = self.parts.binary_search_by_key(&(std::cmp::Reverse(self.tree.size(node)), 0), |&(_, n)| {
-                (std::cmp::Reverse(n.map_or(0, |n| self.tree.size(n))), 0)
-            });
-            swatch(ui, pos2(x, rect.center().y - 5.0), way.map_or(1.0, |i| self.ways[i]), true);
-            x += 18.0;
+        if let Some(part) = part.filter(|_| plain) {
+            self.swatch(ui, pos2(x, rect.top() + 3.0), rect.height() - 6.0, part);
+            x += SWATCH + 12.0;
         }
         let places = self.view != View::Map;
         let y = if places { rect.top() + 5.0 } else { rect.top() + 6.0 };
@@ -899,17 +1071,24 @@ impl Results {
         }
     }
 
+    /// The color of a part, in the list.
+    fn swatch(&self, ui: &Ui, min: Pos2, height: f32, part: usize) {
+        let mut color = self.ribbon.color(part);
+        let part = part.min(self.ribbon.parts());
+        if self.over.or(self.hot).is_some_and(|hot| hot.min(self.ribbon.parts()) != part) {
+            color = color.lerp_to_gamma(pixels::BLACK, 0.45);
+        }
+        let selected = self.selected.get(part) == Some(&true);
+        theme::swatch(ui, Rect::from_min_size(min, vec2(SWATCH, height)), selected, color);
+    }
+
     fn selection_bar(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui);
         ui.painter().hline(ui.max_rect().x_range(), ui.max_rect().top() + 4.0, Stroke::new(1.0, p.line));
         ui.add_space(14.0);
-        if let State::Work { task, items, .. } = &self.removal {
+        if let State::Work { task, items } = &self.removal {
             ui.horizontal_wrapped(|ui| {
-                let done = task.progress.files.load(Relaxed);
-                let text = t("Removing: {done} of {all}")
-                    .replace("{done}", &text::count(done))
-                    .replace("{all}", &text::count(items.len() as u64));
-                ui.label(text);
+                ui.label(removal::status_text(items));
                 if !self.is_local() {
                     theme::weak(ui, t("The current removal continues on the other computer if you close RonusDisk."));
                     return;
@@ -919,6 +1098,10 @@ impl Results {
                     task.progress.cancel.store(true, Relaxed);
                 }
             });
+            return;
+        }
+        if self.removal.is_removing() {
+            ui.label(t("Updating the list…"));
             return;
         }
         if let Some(notice) = &self.notice {
@@ -936,8 +1119,7 @@ impl Results {
             let busy = self.removal.is_busy();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::primary(ui, !busy, t("Remove…")).clicked() {
-                    let (engine, source, nodes) = (&self.engine, &self.target.source, self.selection.top());
-                    self.removal = State::check(ui.ctx(), engine, source, &self.tree, nodes);
+                    self.check_removal(ui.ctx());
                 }
                 if !busy && theme::link(ui, t("Clear")).clicked() {
                     self.selection.clear();
@@ -946,6 +1128,22 @@ impl Results {
                 }
             });
         });
+    }
+
+    fn check_removal(&mut self, ctx: &Context) {
+        let nodes: HashSet<_> = self.selection.top().iter().copied().collect();
+        if nodes.is_empty() {
+            self.removal = State::Idle;
+            return;
+        }
+        let mut copies = HashMap::new();
+        for set in self.duplicates.ready().into_iter().flatten().filter(|s| s.iter().any(|n| nodes.contains(n))) {
+            let stays = |n: &&NodeId| !self.tree.is_removed(**n) && !self.selection.covers(&self.tree, **n);
+            let stay = Arc::new(set.iter().filter(stays).map(|&n| self.tree.item(n)).collect::<Vec<_>>());
+            copies.extend(set.iter().filter(|n| nodes.contains(n)).map(|&n| (n, stay.clone())));
+        }
+        let (source, top) = (&self.target.source, self.selection.top());
+        self.removal = State::check(ctx, &self.engine, source, &self.tree, top, &copies);
     }
 
     /// The steps of the removal.
@@ -971,28 +1169,29 @@ impl Results {
                     _ => State::Confirm { items, last_copies, accepted, shown },
                 }
             }
-            State::Work { task, items, mut done } => {
-                done.resize(task.progress.files.load(Relaxed) as usize, motion.now);
+            State::Work { task, items } => {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 match task.poll() {
-                    None => State::Work { task, items, done },
+                    None => State::Work { task, items },
                     Some(results) => {
-                        State::Finish { results: results.unwrap_or_else(|| State::unknown(&items)), items, done }
+                        action = Some(Action::Refresh);
+                        let results = results.unwrap_or_else(|| State::unknown(&items));
+                        State::Finish { results, items, since: motion.now }
                     }
                 }
             }
-            State::Finish { items, results, done } => {
+            State::Finish { items, results, since } => {
                 // The other searches use the tree. They start again when the user opens their view.
                 self.duplicates.stop();
                 self.cleanup.stop();
                 self.large.stop();
                 self.apps.stop();
                 self.leftovers.stop();
-                let cold = motion.still || done.last().is_none_or(|time| motion.now - time > COOL_SECONDS);
+                let cold = motion.still || (!self.ribbon.eating && motion.now - since > LEVEL_SECONDS);
                 match Arc::get_mut(&mut self.tree).filter(|_| cold) {
                     None => {
                         ctx.request_repaint_after(Duration::from_millis(30));
-                        State::Finish { items, results, done }
+                        State::Finish { items, results, since }
                     }
                     Some(tree) => {
                         for (item, _) in items.iter().zip(&results).filter(|(_, r)| r.is_ok()) {
@@ -1003,6 +1202,7 @@ impl Results {
                             self.dir = parent;
                         }
                         self.rebuild(false);
+                        self.ribbon.grow();
                         State::report(&items, results)
                     }
                 }
@@ -1023,6 +1223,18 @@ impl Results {
     }
 }
 
+/// The width of the color of an item in the list.
+const SWATCH: f32 = 22.0;
+
+/// A checkbox keeps its ID while the list scrolls.
+fn check_id(row: Row) -> Id {
+    Id::unique(match row {
+        Row::Doubtful => ("check", 0, 0),
+        Row::Title(block) => ("check", block, NodeId::MAX),
+        Row::Item(block, node) => ("check", block, node),
+    })
+}
+
 const DOUBTFUL: &str = "Open and examine each item before you select it. RonusDisk cannot know if you need it.";
 
 /// If the search is in progress, and if it failed.
@@ -1041,15 +1253,6 @@ fn rail(ui: &Ui, rect: Rect, indent: f32) {
     for i in 0..(rect.height() / 6.0) as usize {
         let min = rect.min + vec2(indent, i as f32 * 6.0 + 1.0);
         ui.painter().rect_filled(Rect::from_min_size(min, vec2(2.0, 2.0)), 0, color);
-    }
-}
-
-/// The color of the item in the ribbon.
-fn swatch(ui: &Ui, min: Pos2, way: f32, visible: bool) {
-    if visible {
-        let rect = Rect::from_min_size(min, vec2(10.0, 10.0));
-        ui.painter().rect_filled(rect, 0, pixels::BLACK);
-        ui.painter().rect_filled(rect.shrink(1.0), 0, pixels::heat_color(heat_at(way)));
     }
 }
 

@@ -39,6 +39,7 @@ fn reduce_motion() -> bool {
         fn sel_registerName(name: *const c_char) -> *mut c_void;
         fn objc_msgSend();
     }
+    // SAFETY: the name is a valid C string, and the function copies it.
     let selector = |name: &CStr| unsafe { sel_registerName(name.as_ptr()) };
     // SAFETY: the types are those of the two methods, which have no arguments. Both exist since macOS 10.12.
     unsafe {

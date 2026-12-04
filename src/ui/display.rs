@@ -1,6 +1,6 @@
-//! The ribbon of a list of sizes, on the black display.
+//! The moving parts of the display: the ribbon of the items, the fire snake and the large numbers.
 
-use super::pixels::{self, Cell, Leds};
+use super::pixels::{self, BLACK, Cell, Leds, PARTS, Point, SMALL};
 use super::theme;
 use eframe::egui::*;
 use std::time::Duration;
@@ -11,7 +11,9 @@ pub struct Motion {
     /// The user asked macOS for less motion.
     pub still: bool,
     pub now: f64,
-    /// The strength of the shimmer: 0 when the user does nothing for some time.
+    /// The time since the last frame.
+    pub dt: f32,
+    /// The strength of the slow movements: 0 when the user does nothing for some time.
     pub shimmer: f32,
 }
 
@@ -20,26 +22,36 @@ pub enum Look {
     Lit,
     /// Small cells: the user selected this part.
     Selected,
-    /// The removal of this part, from 0 to 1.
-    Cooling(f32),
-    /// Free space.
-    Off,
+    /// The app removes this part. `done` is the part that does not exist now. `now`: this part is in work.
+    Removing {
+        done: f32,
+        now: bool,
+    },
 }
+
+/// The length of the snake that eats the removed items, in cells.
+const BODY: f32 = 22.0;
+/// The length of the dots behind the snake.
+const CRUMBS: f32 = 26.0;
 
 #[derive(Default)]
 pub struct Ribbon {
     weights: Vec<u64>,
     grid: (usize, usize),
+    curve: Vec<Point>,
+    length: f32,
     cells: Vec<Cell>,
-    /// For each place of the grid: the index of its cell.
-    places: Vec<Option<u32>>,
-    ends: Vec<usize>,
+    /// For each place of the grid: the way of its cell.
+    places: Vec<Option<f32>>,
+    /// The end of each part, from the head (0) to the tail (1).
+    ends: Vec<f32>,
     born: Option<f64>,
-}
-
-/// The heat at a place of the ribbon, from the head (0) to the tail (1).
-pub fn heat_at(way: f32) -> f32 {
-    0.2 + 0.8 * (1.0 - way).powf(1.3)
+    /// How far the snake went into each part, in cells.
+    eaten: Vec<f32>,
+    /// A removal is in progress.
+    pub removing: bool,
+    /// The snake did not eat all the removed parts.
+    pub eating: bool,
 }
 
 impl Ribbon {
@@ -47,143 +59,265 @@ impl Ribbon {
     pub fn set(&mut self, weights: Vec<u64>, grow: bool) {
         self.weights = weights;
         self.grid = (0, 0);
+        self.eaten.clear();
         if grow {
-            self.born = None;
+            self.grow();
         }
     }
 
-    /// The number of parts that have their own cells.
+    /// The ribbon uncoils from its head again.
+    pub fn grow(&mut self) {
+        self.born = None;
+    }
+
+    /// The number of parts that have their own color.
     pub fn parts(&self) -> usize {
         self.ends.len()
     }
 
+    /// The color of a part, the same in the list.
+    pub fn color(&self, part: usize) -> Color32 {
+        if part < self.ends.len() { PARTS[part] } else { SMALL }
+    }
+
+    fn layout(&mut self, leds: &Leds, margin: f32) {
+        self.grid = (leds.cols, leds.rows);
+        self.curve = pixels::spiral(leds.cols, leds.rows, margin);
+        self.length = pixels::length(&self.curve);
+        self.cells = pixels::trace(leds.cols, leds.rows, self.curve.iter().copied());
+        self.places = vec![None; leds.cols * leds.rows];
+        for cell in &self.cells {
+            self.places[cell.at.1 * leds.cols + cell.at.0] = Some(cell.way);
+        }
+        let ends = pixels::split(&self.weights, self.cells.len(), 14);
+        self.ends = ends.into_iter().map(|end| self.cells.get(end).map_or(2.0, |cell| cell.way)).collect();
+    }
+
     /// Draws the ribbon. The result is the part below the pointer. The part after the last one has all the small items.
+    /// `coil` is the way that the ribbon must still go to its place, from 1 to 0.
     pub fn show(
         &mut self,
         ui: &Ui,
         rect: Rect,
         motion: Motion,
         hot: Option<usize>,
+        coil: f32,
         look: impl Fn(usize) -> Look,
     ) -> Option<usize> {
-        let pitch = (rect.width().min(rect.height()) / 70.0).clamp(4.0, 10.0);
+        let pitch = (rect.width().min(rect.height()) / 74.0).clamp(4.0, 10.0);
         let leds = Leds::new(rect, pitch, ui.pixels_per_point());
         if self.grid != (leds.cols, leds.rows) {
-            self.grid = (leds.cols, leds.rows);
-            self.cells = pixels::trace(leds.cols, leds.rows, pixels::spiral(leds.cols, leds.rows));
-            self.places = vec![None; leds.cols * leds.rows];
-            for (i, cell) in self.cells.iter().enumerate() {
-                self.places[cell.at.1 * leds.cols + cell.at.0] = Some(i as u32);
-            }
-            self.ends = pixels::split(&self.weights, self.cells.len(), 5);
+            self.layout(&leds, 20.0 / pitch);
         }
         if self.weights.iter().all(|&w| w == 0) {
             return None;
         }
 
-        let total = self.cells.len() as f32;
         let pointer =
             ui.input(|i| i.pointer.hover_pos()).filter(|&p| ui.rect_contains_pointer(rect) && rect.contains(p));
         let under = pointer
             .and_then(|p| leds.at(p))
             .and_then(|(x, y)| self.places[y * leds.cols + x])
-            .map(|cell| self.ends.partition_point(|&end| end <= cell as usize));
-        let hot = under.or(hot);
+            .map(|way| self.ends.partition_point(|&end| end <= way));
+        let hot = under.or(hot).filter(|_| !self.removing);
 
-        // The ribbon uncoils from its head when it appears.
+        // The ribbon of a different folder uncoils from its head.
         let age = (motion.now - *self.born.get_or_insert(motion.now)) as f32 / 0.6;
-        let grown = if motion.still || age >= 1.0 { 1.0 } else { 1.0 - (1.0 - age).powi(3) };
-        let moves = grown < 1.0 || motion.shimmer > 0.0;
-        if moves && !motion.still {
-            ui.ctx().request_repaint_after(Duration::from_millis(if grown < 1.0 { 8 } else { 33 }));
+        let grown = if motion.still || coil > 0.0 || age >= 1.0 { 2.0 } else { 1.0 - (1.0 - age).powi(3) };
+        if coil > 0.0 {
+            self.born = Some(motion.now - 1.0);
+        }
+        if !motion.still && (grown < 1.0 || coil > 0.0 || self.removing) {
+            ui.ctx().request_repaint();
+        } else if motion.shimmer > 0.0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
 
-        let width = self.cells.len() / (leds.cols.min(leds.rows) * 4).max(1) + 1;
-        let mut mesh = Mesh::default();
-        mesh.reserve_triangles(self.cells.len() * 2);
-        mesh.reserve_vertices(self.cells.len() * 4);
-        let (mut part, mut start) = (0, 0);
-        let mut current = look(0);
-        for (i, cell) in self.cells.iter().enumerate() {
-            while self.ends.get(part).is_some_and(|&end| i >= end) {
+        let looks: Vec<_> = (0..self.ends.len()).map(look).collect();
+        let snake = self.eat(&looks, motion);
+        let moved;
+        let cells = if coil > 0.0 {
+            moved = pixels::trace(leds.cols, leds.rows, pixels::coil(&self.curve, coil));
+            &moved
+        } else {
+            &self.cells
+        };
+        let (mut clear, mut mesh) = (Mesh::default(), Mesh::default());
+        let (mut part, mut start) = (0, 0.0);
+        for cell in cells.iter().take_while(|c| c.way <= grown) {
+            while self.ends.get(part).is_some_and(|&end| cell.way >= end) {
                 start = self.ends[part];
                 part += 1;
-                current = if part < self.ends.len() { look(part) } else { Look::Lit };
             }
-            let way = i as f32 / total;
-            if way > grown {
-                break;
+            let place = (cell.way - start) * self.length;
+            if part > 0 && place < 1.0 {
+                continue;
             }
-            let long = self.ends.get(part).is_some_and(|&end| end - start > width * 4);
-            let mut heat = heat_at(way);
-            if part > 0 && i - start < width && long {
-                heat = 0.05;
-            } else if cell.edge {
-                heat *= 0.6;
-            } else if part % 2 == 1 {
-                heat *= 0.9;
+            let heat = match snake {
+                Some((eater, head)) if eater == part || eater == usize::MAX => {
+                    let behind = if eater == part { head - place } else { head - cell.way * self.length };
+                    (0.0..BODY).contains(&behind).then(|| 1.0 - 0.85 * behind / BODY)
+                }
+                _ => None,
+            };
+            if let Some(heat) = heat {
+                leds.clear_cell(&mut clear, cell.at);
+                leds.cell(&mut mesh, cell.at, if cell.edge { heat * 0.7 } else { heat }, 1.0);
+                continue;
             }
             let mut size = 1.0;
-            match current {
-                Look::Lit => {}
-                Look::Selected => size = 0.45,
-                Look::Cooling(k) => {
-                    heat *= (1.0 - k).powi(2);
-                    size = 0.45;
+            match looks.get(part) {
+                Some(Look::Selected) => size = 0.5,
+                Some(Look::Removing { .. }) => {
+                    size = 0.5;
+                    let behind = self.eaten.get(part).map_or(-1.0, |eaten| eaten - place);
+                    if behind > 0.0 && pixels::bayer(cell.at.0, cell.at.1) > 0.6 * (1.0 - (behind - BODY) / CRUMBS) {
+                        continue;
+                    }
                 }
-                Look::Off => (heat, size) = (0.13, 0.4),
+                _ => {}
             }
-            if hot.is_some_and(|h| h == part) {
-                heat = 0.68 + heat * 0.32;
-            } else if hot.is_none() && motion.shimmer > 0.0 && current != Look::Off {
+            let mut color = self.color(part);
+            if cell.edge && size == 1.0 {
+                color = color.lerp_to_gamma(BLACK, 0.38);
+            }
+            if hot.is_some_and(|h| h != part) {
+                color = color.lerp_to_gamma(BLACK, 0.62);
+            } else if hot.is_none() && motion.shimmer > 0.0 {
                 // A band of light travels to the head, in steps as on a LED panel.
                 let step = (motion.now * 15.0).floor() as f32 / 15.0;
-                let wave = ((cell.way * 4.0 + step * 0.22).fract() * std::f32::consts::PI).sin().powi(12);
-                heat += wave * 0.16 * motion.shimmer;
+                let wave = ((cell.way * 3.0 + step * 0.2).fract() * std::f32::consts::PI).sin().powi(40);
+                color = color.lerp_to_gamma(Color32::WHITE, wave * 0.35 * motion.shimmer);
             }
-            if heat > 0.02 {
-                let light = if hot.is_some_and(|h| h != part) { 0.42 } else { 1.0 };
-                let color = pixels::heat_color(heat).lerp_to_gamma(pixels::BLACK, 1.0 - light);
-                leds.colored_cell(&mut mesh, cell.at, heat, size, color);
+            leds.clear_cell(&mut clear, cell.at);
+            leds.color_cell(&mut mesh, cell.at, size, color);
+        }
+        ui.painter().add(clear);
+        ui.painter().add(mesh);
+        under.filter(|_| coil == 0.0)
+    }
+
+    /// Moves the snake through the parts that the app removed, one after the other. The result is the part of the
+    /// snake and its place there. `usize::MAX` is the full ribbon.
+    fn eat(&mut self, looks: &[Look], motion: Motion) -> Option<(usize, f32)> {
+        if !self.removing {
+            return None;
+        }
+        let length = |part: usize| {
+            let start = if part == 0 { 0.0 } else { self.ends[part - 1] };
+            (self.ends[part].min(1.0) - start) * self.length
+        };
+        let goals: Vec<_> = looks
+            .iter()
+            .enumerate()
+            .map(|(part, look)| match look {
+                Look::Removing { done, .. } if *done >= 1.0 => length(part) + BODY + CRUMBS,
+                Look::Removing { done, .. } => done * length(part),
+                _ => 0.0,
+            })
+            .collect();
+        self.eaten.resize(looks.len(), 0.0);
+        let left: f32 = goals.iter().zip(&self.eaten).map(|(goal, eaten)| (goal - eaten).max(0.0)).sum();
+        // If there is much to eat, the snake is faster, so that it does not delay the result.
+        let mut step = if motion.still { f32::MAX } else { motion.dt * (110.0 + left * 1.6) };
+        let mut snake = None;
+        for (part, (goal, eaten)) in goals.iter().zip(&mut self.eaten).enumerate() {
+            if *eaten < *goal && step > 0.0 {
+                let bite = (goal - *eaten).min(step);
+                *eaten += bite;
+                step -= bite;
+                snake = Some((part, *eaten));
             }
         }
-        ui.painter().add(mesh);
-        under
+        self.eating = goals.iter().zip(&self.eaten).any(|(goal, eaten)| goal - eaten > 1.0);
+        if motion.still {
+            return None;
+        }
+        // While an item is in work, the snake goes through it and back. It does not eat before the item is gone.
+        let patrol = |length: f32| {
+            let way = length + BODY;
+            let place = (motion.now as f32 * 90.0) % (2.0 * way);
+            if place < way { place } else { 2.0 * way - place }
+        };
+        let now = looks.iter().position(|look| matches!(look, Look::Removing { now: true, .. }));
+        let hidden = !looks.iter().any(|look| matches!(look, Look::Removing { .. }));
+        snake
+            .or(now.map(|part| (part, self.eaten[part].max(patrol(length(part))))))
+            .or(hidden.then(|| (usize::MAX, patrol(self.length))))
     }
 }
 
-/// A large number in cells, with its unit and one line of text below it.
-pub fn caption(ui: &Ui, corner: Pos2, width: f32, number: &str, unit: &str, text: &str) {
+/// A large number in cells, with its unit and one line of text below it. The result is the place of the text.
+pub fn caption(ui: &Ui, display: Rect, pitch: f32, color: Color32, number: &str, unit: &str, text: &str) -> Rect {
+    let corner = display.left_bottom() + vec2(28.0, -24.0);
+    let width = display.width() - 56.0;
     let painter = ui.painter();
     let detail = theme::line(ui, text, TextStyle::Body, theme::ON_BLACK_WEAK, width);
-    let top = corner.y - detail.size().y - 8.0 - 28.0;
-    painter.galley(pos2(corner.x, corner.y - detail.size().y), detail, theme::ON_BLACK_WEAK);
-    let mut mesh = Mesh::default();
     let (cells, columns) = pixels::lettering(number);
-    let leds = Leds::new(
-        Rect::from_min_size(pos2(corner.x, top), vec2(columns as f32, 7.0) * 4.0 + Vec2::splat(0.5)),
-        4.0,
-        ui.pixels_per_point(),
-    );
+    let size = vec2(columns as f32, 7.0) * pitch;
+    let top = corner.y - detail.size().y - 8.0 - size.y;
+    let mut place = put(painter, pos2(corner.x, corner.y - detail.size().y), detail, theme::ON_BLACK_WEAK);
+    let digits = Rect::from_min_size(pos2(corner.x, top), size);
+    let leds = Leds::new(digits.expand(0.25), pitch, ui.pixels_per_point());
+    let mut mesh = Mesh::default();
     for at in cells {
-        leds.cell(&mut mesh, at, 0.9, 1.0);
+        leds.color_cell(&mut mesh, at, 1.0, color);
     }
     painter.add(mesh);
-    let unit = theme::line(ui, unit, TextStyle::Body, theme::ON_BLACK, width);
-    painter.galley(pos2(corner.x + columns as f32 * 4.0 + 8.0, top + 29.0 - unit.size().y), unit, theme::ON_BLACK);
+    let unit = theme::line(ui, unit, TextStyle::Body, theme::ON_BLACK, width - size.x - 8.0);
+    place = place.union(digits);
+    let at = pos2(digits.right() + 8.0, digits.bottom() + 1.0 - unit.size().y);
+    place.union(put(painter, at, unit, theme::ON_BLACK))
 }
 
-/// The comet of a running scan. Without motion, it stays in one place.
-pub fn comet(ui: &Ui, rect: Rect, motion: Motion) {
-    let leds = Leds::new(rect, (rect.width() / 84.0).clamp(7.0, 14.0), ui.pixels_per_point());
-    let time = if motion.still { 1.4 } else { (motion.now * 30.0).floor() as f32 / 30.0 };
-    let mut mesh = Mesh::default();
-    for cell in pixels::trace(leds.cols, leds.rows, pixels::comet(leds.cols, leds.rows, time)) {
-        let heat = 0.08 + 0.92 * (1.0 - cell.way).powf(1.4);
-        leds.cell(&mut mesh, cell.at, if cell.edge { heat * 0.6 } else { heat }, 1.0);
+fn put(painter: &Painter, at: Pos2, galley: std::sync::Arc<Galley>, color: Color32) -> Rect {
+    let place = Rect::from_min_size(at, galley.size());
+    painter.galley(at, galley, color);
+    place
+}
+
+/// The fire snake of a scan.
+#[derive(Clone, Copy)]
+pub struct Snake {
+    born: Option<f64>,
+    phase: f32,
+    speed: f32,
+}
+
+impl Snake {
+    pub fn new() -> Self {
+        Self { born: None, phase: 2.1, speed: 2.1 }
     }
-    ui.painter().add(mesh);
-    if !motion.still {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+
+    /// The snake swims faster near the end of the scan. `done` is the scanned part, if the app knows it.
+    pub fn swim(&mut self, motion: Motion, done: Option<f32>) {
+        let age = (motion.now - *self.born.get_or_insert(motion.now)) as f32;
+        let done = done.unwrap_or(1.0 - (-age / 10.0).exp()).clamp(0.0, 1.0);
+        let goal = 2.1 + 8.5 * done * done;
+        self.speed += (goal - self.speed) * (1.0 - (-motion.dt * 2.0).exp());
+        self.phase += motion.dt * self.speed;
+    }
+
+    /// `leave` is the time since the end of the scan, in seconds.
+    pub fn show(&self, ui: &Ui, rect: Rect, motion: Motion, leave: f32) {
+        let leds = Leds::new(rect, (rect.width() / 84.0).clamp(7.0, 14.0), ui.pixels_per_point());
+        let (phase, shift) = if motion.still {
+            (2.9, 0.0)
+        } else {
+            let age = self.born.map_or(0.0, |born| (motion.now - born) as f32 - leave);
+            let enter = -0.9 * (1.0 - age / 0.45).clamp(0.0, 1.0).powi(3);
+            (self.phase, enter + 14.0 * leave * leave)
+        };
+        let (mut clear, mut mesh) = (Mesh::default(), Mesh::default());
+        for cell in pixels::trace(leds.cols, leds.rows, pixels::snake(leds.cols, leds.rows, phase, shift)) {
+            let heat = 0.16 + 0.84 * (1.0 - cell.way).powf(1.4);
+            leds.clear_cell(&mut clear, cell.at);
+            leds.cell(&mut mesh, cell.at, if cell.edge { heat * 0.6 } else { heat }, 1.0);
+        }
+        ui.painter().add(clear);
+        ui.painter().add(mesh);
+        if !motion.still {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        }
     }
 }

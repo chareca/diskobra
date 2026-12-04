@@ -91,7 +91,6 @@ const SYSTEM: &[&str] = &[
 const TOOL_CACHES: &[&str] = &[
     "cocoapods",
     "composer",
-    "deno",
     "electron",
     "go-build",
     "homebrew",
@@ -120,7 +119,7 @@ const STORE_PATHS: &[&str] =
     &[".local/share/pnpm/store", ".m2/repository", ".nuget/packages", ".yarn/berry/cache", "Library/pnpm/store"];
 
 /// Entries of `~/Library/Caches` that macOS controls, or that also have data of the user. JetBrains keeps the local
-/// history there, and Poetry its virtual environments.
+/// history there, Poetry its virtual environments, and Deno the databases and the `localStorage` of programs.
 const DOUBTFUL_CACHES: &[&str] = &[
     "Animoji",
     "CloudKit",
@@ -132,6 +131,7 @@ const DOUBTFUL_CACHES: &[&str] = &[
     "PassKit",
     "SiriTTS",
     "TemporaryItems",
+    "deno",
     "familycircled",
     "pypoetry",
 ];
@@ -437,7 +437,7 @@ pub(crate) fn sample(root: &str, entries: &[(&str, u64)]) -> Tree {
             let found = tree.children(parent).find(|&c| tree.name(c) == *part);
             parent = found.unwrap_or_else(|| {
                 let size = if is_dir { 0 } else { size << 20 };
-                tree.push(parent, &crate::tree::Entry { name: OsStr::new(part), size, modified: 100, is_dir })
+                tree.push(parent, &crate::tree::Entry { name: OsStr::new(part), size, modified: 100, inode: 1, is_dir })
             });
         }
     }

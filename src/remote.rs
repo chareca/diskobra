@@ -3,17 +3,18 @@
 //! The app sends a POSIX script to `sh -s` on the host. Thus the login shell of the host has no effect on the quotes.
 //! The host is not trusted: each line has a maximum length, and no path can be outside the selected directory.
 
+use crate::remove::{CHANGED, PROTECTED, Removal, VOLUME, refused};
 use crate::tree::Entry;
 use crate::volumes::{Kind, Volume};
-use crate::{NodeId, Progress, Tree};
+use crate::{Item, NodeId, Progress, Tree};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv6Addr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,18 +66,48 @@ else
 fi
 "#;
 
-/// Removes `$name` in the directory `$dir`. The script examines the real path, after the symbolic links of `$dir`.
-/// It protects the system, the home directories, the SSH keys, the volumes and all directories that contain them.
+/// Removes `$name` in the directory `$parent` of `$root`. `$root` can be a link, but nothing below it.
+/// The shell goes into the directory first. A new link in the path has no effect after that.
+/// The script compares the item with the scan: `$kind`, `$inode` and `$modified`.
+/// It protects the system, the home directories, the keys, the volumes and all directories that contain them.
 const REMOVE: &str = r#"
+secret() {
+    case $1 in
+        (.ssh|.ssh/*|.gnupg|.gnupg/*|Library|Library/Keychains|Library/Keychains/*) echo protected ;;
+    esac
+}
+changed() {
+    if stat -c %f / >/dev/null 2>&1; then
+        now=$(stat -c '%f %i %Y' "./$name")
+        # FAT, exFAT and FUSE on Linux can give a new inode to the same item.
+        case $(stat -f -c %t .) in (4d44|2011bab0|65735546) kind=$kind-time ;; esac
+    else
+        now=$(stat -f '%Xp %i %m' "./$name")
+    fi
+    set -- $now
+    case $kind,$1 in
+        (dir,4???) [ "$2" != "$inode" ] ;;
+        (file,4???) true ;;
+        (file,????) [ "$2 $3" != "$inode $modified" ] ;;
+        (dir-time,4???) [ "$3" != "$modified" ] ;;
+        (file-time,4???) true ;;
+        (file-time,????) [ "$3" != "$modified" ] ;;
+        (*) true ;;
+    esac
+}
 check() {
-    cd -P -- "$dir" && real=$(pwd -P) || { echo missing; return; }
+    cd -P -- "$root" && top=$(pwd -P) || { echo missing; return; }
+    cd -P -- "./$parent" && real=$(pwd -P) || { echo missing; return; }
+    top=${top#/System/Volumes/Data}
+    below=${real#/System/Volumes/Data}
+    [ "${below%/}" = "${top%/}${parent:+/$parent}" ] || { echo changed; return; }
     [ -e "./$name" ] || [ -L "./$name" ] || { echo missing; return; }
     path=${real%/}/$name
     short=${path#/System/Volumes/Data}
     case ${short#/private} in
         (/usr/local/*/*|/usr/home/*/*|/run/media/*/*/*) ;;
         (/bin/*|/boot/*|/dev/*|/etc/*|/lib/*|/lib32/*|/lib64/*|/libexec/*|/proc/*|/run/*|/sbin/*|/sys/*|/usr/*) echo protected; return ;;
-        (/System/*|/var/db/*|/var/lib/dpkg/*|/var/run/*) echo protected; return ;;
+        (/System/*|/Library/Keychains/*|/var/db/*|/var/lib/dpkg/*|/var/run/*) echo protected; return ;;
         (/volume[0-9]*/homes/*/*) ;;
         (/volume[0-9]*/homes/*) echo protected; return ;;
         (/home/*/*|/Users/*/*|/media/*/*|/mnt/*/*|/share/*/*|/Volumes/*/*|/volume[0-9]*/*/*|/var/lib/*/*) ;;
@@ -102,10 +133,13 @@ check() {
         done
         { cut -d: -f6 /etc/passwd; printf '%s\n' "$HOME"; (cd && pwd -P); } | while IFS= read -r used; do
             case $used in ("$path"|"$path"/*) echo protected; break ;; esac
-            case $path in ("$used"/.ssh|"$used"/.ssh/*) echo protected; break ;; esac
+            case $path in ("$used"/*) secret "${path#"$used"/}" ;; esac
         done
+        # The home directories of macOS are not in /etc/passwd.
+        case $short in (/home/*/*|/Users/*/*) secret "${short#/*/*/}" ;; esac
     )
     [ -z "$found" ] || { printf '%s\n' "$found"; return; }
+    if changed; then echo changed; return; fi
     one=--one-file-system
     rm -f $one 2>/dev/null || one=
     rm -rf $one -- "./$name"
@@ -172,12 +206,16 @@ fn quote(text: &[u8]) -> Vec<u8> {
 
 /// Text from the host, without control characters and without invisible characters, and with a maximum length.
 fn clean(text: &[u8]) -> String {
+    clean_to(text, 500)
+}
+
+fn clean_to(text: &[u8], length: usize) -> String {
     let invisible = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}');
     let text: String = String::from_utf8_lossy(text)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .filter(|&c| !invisible(c))
-        .take(500)
+        .take(length)
         .collect();
     text.trim().into()
 }
@@ -186,13 +224,32 @@ fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
 
+/// Records each connection to a host. `item` is the path on the host.
+fn record<T>(event: &str, host: &Host, item: &Path, result: io::Result<T>) -> io::Result<T> {
+    let target = format!("{}:{}", host.as_str(), clean_to(item.as_os_str().as_bytes(), 4096));
+    let Err(error) = &result else {
+        crate::log::event(event, &target, "ok", "");
+        return result;
+    };
+    let (text, kind) = (error.to_string(), error.kind());
+    if text == KEY_CHANGED {
+        crate::log::event("ssh_host_key_changed", &target, "refused", &text);
+    }
+    let outcome = match kind {
+        io::ErrorKind::PermissionDenied => "refused",
+        io::ErrorKind::Interrupted => "canceled",
+        _ => "error",
+    };
+    crate::log::event(event, &target, outcome, &text);
+    result
+}
+
+const KEY_CHANGED: &str = "The key of this host changed. A different computer can be in its place. Make sure that the host is correct before you connect again.";
+
 /// Why `ssh` did not start the script.
 fn connection_error(stderr: &str) -> io::Error {
     let known = [
-        (
-            "IDENTIFICATION HAS CHANGED",
-            "The key of this host changed. A different computer can be in its place. Make sure that the host is correct before you connect again.",
-        ),
+        ("IDENTIFICATION HAS CHANGED", KEY_CHANGED),
         (
             "ost key verification failed",
             "The key of this host is not known. Connect one time with ssh in Terminal, then try again.",
@@ -217,6 +274,16 @@ fn connection_error(stderr: &str) -> io::Error {
 fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<()> {
     line.clear();
     reader.take(MAX_LINE).read_until(b'\n', line).map(drop)
+}
+
+/// Tells if the process ended, but keeps its process ID until `wait`.
+fn has_ended(child: &Child) -> bool {
+    // SAFETY: `siginfo_t` is plain data, and the pointer is valid during the call.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, child.id(), &mut info, flags) != 0 || info.si_pid != 0
+    }
 }
 
 /// Runs a script and gives each line of its output to `line`. Returns the error text of a script that came to its end.
@@ -258,7 +325,7 @@ fn run(
         });
         scope.spawn(|| {
             let mut last = None;
-            while !matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            while !has_ended(&child) {
                 let now = Instant::now();
                 // After the end of the output, `ssh` gets a short time to send the last errors.
                 let late = done.load(Relaxed) && now - *last.get_or_insert(now) > Duration::from_secs(2);
@@ -268,7 +335,7 @@ fn run(
                 thread::sleep(Duration::from_millis(10));
             }
             // The group also contains a ProxyCommand, which can keep the pipes open.
-            // SAFETY: `kill` has no memory conditions. The group belongs to the child.
+            // SAFETY: `kill` has no memory conditions. Nobody waited for the child, so no other group can have its ID.
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = child.wait();
         });
@@ -321,7 +388,7 @@ fn check_path(path: &Path) -> io::Result<()> {
 }
 
 pub fn volumes(host: &Host) -> io::Result<Vec<Volume>> {
-    volumes_with(ssh(host, None))
+    record("ssh_volumes", host, Path::new("/"), volumes_with(ssh(host, None)))
 }
 
 fn volumes_with(command: Command) -> io::Result<Vec<Volume>> {
@@ -366,7 +433,7 @@ fn parse_volume(line: &str) -> Option<Volume> {
 }
 
 pub fn scan(host: &Host, root: &Path, progress: &Progress) -> io::Result<Tree> {
-    scan_with(ssh(host, None), root, progress)
+    record("ssh_scan", host, root, scan_with(ssh(host, None), root, progress))
 }
 
 fn scan_with(command: Command, root: &Path, progress: &Progress) -> io::Result<Tree> {
@@ -436,7 +503,7 @@ impl Builder {
             .checked_add(size)
             .filter(|&b| b <= i64::MAX as u64)
             .ok_or_else(|| invalid("The answer of the host is not valid."))?;
-        let node = Entry { name: OsStr::from_bytes(name), size, modified: entry.modified, is_dir };
+        let node = Entry { name: OsStr::from_bytes(name), size, modified: entry.modified, inode: entry.id.1, is_dir };
         let id = self.tree.push(self.parents[level].1, &node);
         if is_dir {
             self.parents.push((path.to_vec(), id));
@@ -467,27 +534,30 @@ fn parse_entry(line: &[u8]) -> Option<(RemoteEntry, &[u8])> {
     Some((RemoteEntry { mode, size, modified, id, links }, fields.next()?))
 }
 
-pub fn remove(host: &Host, path: &Path) -> io::Result<()> {
-    let result = remove_with(ssh(host, None), path);
-    let target = format!("{}:{}", host.as_str(), path.display());
-    match &result {
-        Ok(()) => crate::log::event("remote_remove", &target, "ok", ""),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            crate::log::event("remote_remove", &target, "refused", &e.to_string());
-        }
-        Err(e) => crate::log::event("remote_remove", &target, "error", &e.to_string()),
-    }
-    result
+pub fn remove(host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
+    let result = match confirmed {
+        Removal::Permanent => remove_with(ssh(host, None), root, item),
+        Removal::Trash => Err(refused("A host has no Trash. Confirm a permanent removal.")),
+    };
+    record("ssh_remove", host, &item.path, result)
 }
 
-fn remove_with(command: Command, path: &Path) -> io::Result<()> {
-    let refused = |text: &'static str| io::Error::new(io::ErrorKind::PermissionDenied, text);
-    check_path(path)?;
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(refused("This path is protected."));
+fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
+    check_path(root)?;
+    check_path(&item.path)?;
+    let below = item.path.strip_prefix(root).map_err(|_| refused(PROTECTED))?;
+    let (Some(parent), Some(name)) = (below.parent(), below.file_name()) else {
+        return Err(refused(PROTECTED));
     };
-    let (dir, name) = (quote(dir.as_os_str().as_bytes()), quote(name.as_bytes()));
-    let script = [b"dir=", dir.as_slice(), b"\nname=", &name, REMOVE.as_bytes()].concat();
+    // The components are without `.` and double slashes, so the script can compare the text.
+    let parent: PathBuf = parent.components().collect();
+    let mut script = Vec::new();
+    for (key, value) in [("root", root.as_os_str()), ("parent", parent.as_os_str()), ("name", name)] {
+        script.extend([key.as_bytes(), b"=", &quote(value.as_bytes()), b"\n"].concat());
+    }
+    let kind = if item.is_dir { "dir" } else { "file" };
+    script.extend(format!("kind={kind}\ninode={}\nmodified={}\n", item.inode, item.modified).into_bytes());
+    script.extend(REMOVE.as_bytes());
     let mut answer = Vec::new();
     let stderr = run(command, &script, &Progress::default(), Duration::MAX, |line| {
         if answer.is_empty() {
@@ -497,8 +567,9 @@ fn remove_with(command: Command, path: &Path) -> io::Result<()> {
     })?;
     match answer.as_slice() {
         b"removed" => Ok(()),
-        b"protected" => Err(refused("This path is protected.")),
-        b"volume" => Err(refused("This path is a volume or contains a volume.")),
+        b"protected" => Err(refused(PROTECTED)),
+        b"changed" => Err(refused(CHANGED)),
+        b"volume" => Err(refused(VOLUME)),
         b"unknown" => Err(refused("The host did not give a list of its volumes.")),
         b"missing" => Err(io::Error::new(io::ErrorKind::NotFound, "The host could not find this item.")),
         _ if stderr.contains("ermission denied") => {
@@ -513,9 +584,7 @@ fn remove_with(command: Command, path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
-    use std::process::Child;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::{env, fs};
 
     /// A directory below $TMPDIR. `drop` removes it.
@@ -673,6 +742,12 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(20));
     }
 
+    /// The item that a scan finds now.
+    fn item(path: &Path) -> Item {
+        let m = fs::symlink_metadata(path).unwrap();
+        Item { path: path.into(), inode: m.ino(), modified: m.mtime(), is_dir: m.is_dir() }
+    }
+
     /// Scans and removes files with difficult names. `command` runs `sh -s`.
     fn exercise(t: &Temp, command: &dyn Fn() -> Command) {
         let names = ["plain", "with 'quotes' \"$(id)\" `id`", "-rf", "ñandú *", "back\\slash"];
@@ -694,15 +769,28 @@ mod tests {
         for name in names {
             let node = tree.find(&t.0.join("link/dir").join(name)).unwrap();
             assert!(tree.modified(node) > 1_700_000_000);
-            remove_with(command(), &tree.path(node)).unwrap();
+            if name == "-rf" {
+                // Through the firmlink of macOS.
+                let data = Path::new("/System/Volumes/Data").join(t.0.strip_prefix("/").unwrap());
+                let found = Item { path: data.join("data/dir/-rf"), ..tree.item(node) };
+                remove_with(command(), &data, &found).unwrap();
+                continue;
+            }
+            remove_with(command(), &t.0.join("link"), &tree.item(node)).unwrap();
         }
         assert_eq!(fs::read_dir(t.0.join("data/dir")).unwrap().count(), 0);
-        assert_eq!(remove_with(command(), &t.0.join("link/dir/plain")).unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert!(remove_with(command(), &t.0.join("data/closed")).unwrap_err().to_string().contains("permission"));
+        let missing = Item { path: t.0.join("data/dir/plain"), ..item(&t.0.join("data/hard")) };
+        assert_eq!(remove_with(command(), &t.0, &missing).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(
+            remove_with(command(), &t.0, &item(&t.0.join("data/closed")))
+                .unwrap_err()
+                .to_string()
+                .contains("permission")
+        );
         // The link goes away, not the directory.
-        remove_with(command(), &t.0.join("link")).unwrap();
+        remove_with(command(), &t.0, &item(&t.0.join("link"))).unwrap();
         assert!(t.0.join("data/dir").exists());
-        remove_with(command(), &t.0.join("data/dir")).unwrap();
+        remove_with(command(), &t.0, &item(&t.0.join("data/dir"))).unwrap();
         assert!(!t.0.join("data/dir").exists());
         assert!(scan_with(command(), &t.0.join("missing"), &progress).is_err());
         assert!(volumes_with(command()).unwrap().iter().any(|v| v.path == Path::new("/")));
@@ -712,6 +800,40 @@ mod tests {
     fn works_with_the_local_shell() {
         let t = Temp::new("shell");
         exercise(&t, &|| t.shell());
+    }
+
+    #[test]
+    fn refuses_an_item_that_changed_after_the_scan() {
+        let t = Temp::new("changed");
+        let changed = |item: &Item| {
+            assert_eq!(remove_with(t.shell(), &t.0, item).unwrap_err().to_string(), CHANGED, "{item:?}");
+        };
+        // A middle directory becomes a link to other data.
+        t.file("cache/sub/data/x", "x");
+        let items = [item(&t.0.join("cache/sub/data")), item(&t.0.join("cache/sub/data/x"))];
+        fs::rename(t.0.join("cache/sub"), t.0.join("backups")).unwrap();
+        std::os::unix::fs::symlink(t.0.join("backups"), t.0.join("cache/sub")).unwrap();
+        items.iter().for_each(changed);
+        assert!(t.0.join("backups/data/x").exists());
+
+        // The same name, but a different inode, time or type.
+        let file = item(&t.file("file", "x"));
+        let dir = item(&t.0.join("backups"));
+        changed(&Item { inode: file.inode + 1, ..file.clone() });
+        changed(&Item { modified: file.modified - 1, ..file.clone() });
+        changed(&Item { is_dir: true, ..file.clone() });
+        changed(&Item { inode: dir.inode + 1, ..dir.clone() });
+        changed(&Item { is_dir: false, ..dir.clone() });
+        assert!(file.path.exists() && dir.path.exists());
+
+        // An item outside the root, and the root, are not items of the scan.
+        assert!(remove_with(t.shell(), &t.0.join("cache"), &file).is_err());
+        assert!(remove_with(t.shell(), &dir.path, &dir).is_err());
+        remove_with(t.shell(), &t.0, &file).unwrap();
+        remove_with(t.shell(), &t.0, &Item { modified: 0, ..dir }).unwrap();
+        assert!(!t.0.join("file").exists() && !t.0.join("backups").exists());
+        let host = Host::parse("invalid").unwrap();
+        assert!(remove(&host, &t.0, &file, Removal::Trash).is_err());
     }
 
     /// A false `rm` records its arguments, so a defect in the guard cannot remove a file.
@@ -724,12 +846,34 @@ mod tests {
         t.file("home/.ssh/authorized_keys", "x");
         t.file("home/a", "x");
         std::os::unix::fs::symlink("/usr", t.0.join("link")).unwrap();
+        for path in ["home/.gnupg/x", "home/Library/Keychains/x", "home/Library/Caches/x"] {
+            t.file(path, "x");
+        }
         let remove = |path: &Path| {
             let mut command = t.shell();
             command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
-            remove_with(command, path)
+            // The identity does not matter here: the guard comes first.
+            let found = fs::symlink_metadata(path).map(|_| item(path)).unwrap_or(Item {
+                path: path.into(),
+                inode: 1,
+                modified: 1,
+                is_dir: false,
+            });
+            // `/etc` and other paths are links on macOS. Their parent is the root of the scan.
+            remove_with(command, path.parent().unwrap_or(path), &found)
         };
-        let own = ["home", "home/.ssh", "home/.ssh/authorized_keys", "link/bin", ""].map(|p| t.0.join(p));
+        let own = [
+            "home",
+            "home/.ssh",
+            "home/.ssh/authorized_keys",
+            "home/.gnupg/x",
+            "home/Library",
+            "home/Library/Keychains",
+            "home/Library/Keychains/x",
+            "link/bin",
+            "",
+        ]
+        .map(|p| t.0.join(p));
         let system =
             ["/", "/etc", "/etc/hosts", "/usr", "/usr/bin", "/bin", "/private", "/private/var", "/var/db", "/Users"];
         for path in own.iter().map(PathBuf::as_path).chain(system.map(Path::new)) {
@@ -742,6 +886,7 @@ mod tests {
         assert!(!record.exists());
         // The false `rm` removes nothing, and the script finds this.
         assert!(remove(&t.0.join("home/a")).unwrap_err().to_string().contains("did not remove"));
+        assert!(remove(&t.0.join("home/Library/Caches")).unwrap_err().to_string().contains("did not remove"));
         assert!(fs::read_to_string(&record).unwrap().contains("-- ./a"));
     }
 
@@ -845,7 +990,13 @@ mod tests {
             let tree = scan_with(shell(), Path::new("/data"), &Progress::default()).unwrap();
             assert_eq!(tree.files(Tree::ROOT), 3, "{image}");
             assert!(tree.find(Path::new("/data/a/b/it's")).is_some());
-            assert!(scan_with(shell(), Path::new("/"), &Progress::default()).unwrap().files(Tree::ROOT) > 1000);
+            let root = Path::new("/");
+            let tree = scan_with(shell(), root, &Progress::default()).unwrap();
+            assert!(tree.files(Tree::ROOT) > 1000);
+            let remove = |path: &str| {
+                let missing = Item { path: path.into(), inode: 1, modified: 1, is_dir: false };
+                remove_with(shell(), root, &tree.find(Path::new(path)).map_or(missing, |n| tree.item(n)))
+            };
             assert!(volumes_with(shell()).unwrap().iter().any(|v| v.path == Path::new("/")));
             for path in [
                 "/etc",
@@ -861,18 +1012,18 @@ mod tests {
                 "/mnt/usb",
                 "/data",
                 "/data/my disk 7",
-                "/data/etc/passwd",
                 "/srv/up",
                 "/boot",
                 "/proc/1",
                 "/tmp",
             ] {
-                let error = remove_with(shell(), Path::new(path)).unwrap_err();
+                let error = remove(path).unwrap_err();
                 let refused = ["protected", "contains a volume", "could not find"];
                 assert!(refused.iter().any(|r| error.to_string().contains(r)), "{image} {path}: {error}");
             }
+            assert_eq!(remove("/data/etc/passwd").unwrap_err().to_string(), CHANGED);
             for path in ["/data/a", "/data/etc", "/mnt/usb/x"] {
-                remove_with(shell(), Path::new(path)).unwrap();
+                remove(path).unwrap();
             }
             let check = b"[ -e /etc/passwd ] && [ ! -e /data/a ] && [ -e /data/hard ] && [ -d /root ] && echo ok";
             lines.clear();

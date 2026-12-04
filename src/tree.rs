@@ -15,12 +15,24 @@ pub struct Entry<'a> {
     pub size: u64,
     /// Unix time in seconds.
     pub modified: i64,
+    pub inode: u64,
+    pub is_dir: bool,
+}
+
+/// An item as the scan found it. A removal refuses an item that is now different.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub path: PathBuf,
+    pub inode: u64,
+    /// Unix time in seconds.
+    pub modified: i64,
     pub is_dir: bool,
 }
 
 struct Node {
     size: u64,
     modified: i64,
+    inode: u64,
     name_start: usize,
     name_len: u32,
     parent: NodeId,
@@ -42,7 +54,7 @@ impl Tree {
 
     pub fn new(root: &Path) -> Self {
         let mut tree = Self { nodes: Vec::new(), names: Vec::new() };
-        tree.add(NONE, &Entry { name: root.as_os_str(), size: 0, modified: 0, is_dir: true });
+        tree.add(NONE, &Entry { name: root.as_os_str(), size: 0, modified: 0, inode: 0, is_dir: true });
         tree
     }
 
@@ -52,6 +64,7 @@ impl Tree {
         self.nodes.push(Node {
             size: entry.size,
             modified: entry.modified,
+            inode: entry.inode,
             name_start: self.names.len(),
             name_len: name.len() as u32,
             parent,
@@ -85,18 +98,23 @@ impl Tree {
         }
         let mut children = Vec::new();
         for id in 0..self.nodes.len() as NodeId {
-            children.clear();
-            children.extend(self.children(id));
-            if children.len() < 2 {
-                continue;
-            }
-            children.sort_unstable_by_key(|&c| (std::cmp::Reverse(self.size(c)), c));
-            self.nodes[id as usize].first_child = children[0];
-            for pair in children.windows(2) {
-                self.nodes[pair[0] as usize].next_sibling = pair[1];
-            }
-            self.nodes[children[children.len() - 1] as usize].next_sibling = NONE;
+            self.sort_children(id, &mut children);
         }
+    }
+
+    /// `children` is a buffer, so that a large tree does not allocate memory for each directory.
+    fn sort_children(&mut self, id: NodeId, children: &mut Vec<NodeId>) {
+        children.clear();
+        children.extend(self.children(id));
+        if children.len() < 2 {
+            return;
+        }
+        children.sort_unstable_by_key(|&c| (std::cmp::Reverse(self.size(c)), c));
+        self.nodes[id as usize].first_child = children[0];
+        for pair in children.windows(2) {
+            self.nodes[pair[0] as usize].next_sibling = pair[1];
+        }
+        self.nodes[children[children.len() - 1] as usize].next_sibling = NONE;
     }
 
     fn node(&self, id: NodeId) -> &Node {
@@ -160,6 +178,11 @@ impl Tree {
             .try_fold(Self::ROOT, |dir, part| self.children(dir).find(|&c| self.name(c) == part.as_os_str()))
     }
 
+    pub fn item(&self, id: NodeId) -> Item {
+        let n = self.node(id);
+        Item { path: self.path(id), inode: n.inode, modified: n.modified, is_dir: n.is_dir }
+    }
+
     /// Removes a node and its content from the tree, not from the disk.
     pub fn remove(&mut self, id: NodeId) {
         let Some(parent) = self.parent(id).filter(|_| !self.is_removed(id)) else { return };
@@ -173,10 +196,11 @@ impl Tree {
             }
         }
         let (size, files) = (self.size(id), self.files(id));
-        let mut ancestor = Some(parent);
+        let (mut ancestor, mut children) = (Some(parent), Vec::new());
         while let Some(a) = ancestor {
             self.nodes[a as usize].size -= size;
             self.nodes[a as usize].files -= files;
+            self.sort_children(a, &mut children);
             ancestor = self.parent(a);
         }
         let mut pending = vec![id];
@@ -194,7 +218,7 @@ mod tests {
     fn sample() -> Tree {
         let mut t = Tree::new(Path::new("/r"));
         let mut add = |parent, name: &str, size, is_dir| {
-            t.push(parent, &Entry { name: OsStr::new(name), size, modified: 1, is_dir })
+            t.push(parent, &Entry { name: OsStr::new(name), size, modified: 1, inode: 1, is_dir })
         };
         let a = add(Tree::ROOT, "a", 0, true);
         add(Tree::ROOT, "big", 50, false);
@@ -213,6 +237,22 @@ mod tests {
         let y = t.find(Path::new("/r/a/y")).unwrap();
         assert_eq!(t.path(y), Path::new("/r/a/y"));
         assert_eq!(t.find(Path::new("/other")), None);
+    }
+
+    #[test]
+    fn remove_keeps_the_largest_children_first() {
+        let mut t = Tree::new(Path::new("/r"));
+        let add = |t: &mut Tree, parent, size, is_dir| {
+            t.push(parent, &Entry { name: OsStr::new("n"), size, modified: 1, inode: 1, is_dir })
+        };
+        let movies = add(&mut t, Tree::ROOT, 0, true);
+        let film = add(&mut t, movies, 90, false);
+        add(&mut t, movies, 1, false);
+        let other = add(&mut t, Tree::ROOT, 10, false);
+        t.finish();
+        assert_eq!(t.children(Tree::ROOT).next(), Some(movies));
+        t.remove(film);
+        assert_eq!(t.children(Tree::ROOT).collect::<Vec<_>>(), [other, movies]);
     }
 
     #[test]

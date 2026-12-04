@@ -9,8 +9,9 @@ mod start;
 mod task;
 mod text;
 mod theme;
+mod wave;
 
-use display::Motion;
+use display::{Motion, Snake, caption};
 use eframe::egui::{self, *};
 use results::{Results, View};
 use ronus::apps::App as InstalledApp;
@@ -24,6 +25,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use task::Task;
+use wave::Wave;
 
 /// The functions of the engine that the interface uses. The tests replace them.
 #[derive(Clone)]
@@ -38,7 +40,8 @@ pub struct Engine {
     pub apps: fn(&Tree, &Path) -> Vec<InstalledApp>,
     pub leftovers: fn(&Tree, &Path) -> Vec<Group>,
     pub removal: fn(&Source, &Path) -> Removal,
-    pub remove: fn(&Source, &Path, Removal) -> io::Result<()>,
+    pub remove: fn(&Source, &ronus::Item, Removal) -> io::Result<()>,
+    pub is_unchanged: fn(&Source, &ronus::Item) -> bool,
 }
 
 impl Default for Engine {
@@ -55,6 +58,7 @@ impl Default for Engine {
             leftovers: ronus::apps::leftovers,
             removal: Source::removal,
             remove: Source::remove,
+            is_unchanged: Source::is_unchanged,
         }
     }
 }
@@ -71,17 +75,28 @@ impl Target {
         let name = path.file_name().map_or_else(|| text::safe(&path), text::safe);
         Self { name, source: Source::Local(path) }
     }
+
+    /// Records the end of a scan.
+    fn log(&self, result: &str, reason: &str) {
+        let place = match &self.source {
+            Source::Local(path) => path.to_string_lossy().into_owned(),
+            Source::Remote(host, path) => format!("{}:{}", host.as_str(), path.display()),
+        };
+        ronus::log::event("scan", &place, result, reason);
+    }
 }
 
 /// What a screen asks the app to do.
 pub enum Action {
     Scan(Target, View),
     Back,
+    /// The free space of the disk changed.
+    Refresh,
 }
 
 enum Screen {
     Start,
-    Scan { target: Target, view: View, task: Task<io::Result<Tree>> },
+    Scan { target: Target, view: View, task: Task<io::Result<Tree>>, snake: Snake },
     Results(Box<Results>),
 }
 
@@ -91,6 +106,7 @@ pub struct App {
     pub still: bool,
     last_input: f64,
     start: Start,
+    wave: Wave,
     screen: Screen,
 }
 
@@ -107,6 +123,7 @@ impl App {
             engine,
             still: false,
             last_input: 0.0,
+            wave: Wave::default(),
             screen: Screen::Start,
         };
         if let Some(path) = path {
@@ -125,20 +142,31 @@ impl App {
                 self.start.error = None;
                 let (scan, source) = (self.engine.scan, target.source.clone());
                 let task = Task::start(ctx, move |progress| scan(&source, progress));
-                self.screen = Screen::Scan { target, view, task };
+                self.screen = Screen::Scan { target, view, task, snake: Snake::new() };
+            }
+            Action::Refresh => {
+                if let Screen::Results(results) = &self.screen {
+                    self.start.refresh_disk(ctx, &self.engine, &results.target.source);
+                }
             }
         }
     }
 
     fn motion(&mut self, ctx: &Context) -> Motion {
-        let (now, active, focused) =
-            ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.is_moving(), i.viewport().focused != Some(false)));
+        let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.1)));
+        let active = ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving());
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
         if active {
             self.last_input = now;
         }
         let left = IDLE_SECONDS - (now - self.last_input);
-        let shimmer = if self.still || !focused { 0.0 } else { left.clamp(0.0, 1.0) as f32 };
-        Motion { still: self.still, now, shimmer }
+        let shimmer = match self.screen {
+            _ if self.still => 0.0,
+            Screen::Scan { .. } => 1.0,
+            _ if !focused => 0.0,
+            _ => left.clamp(0.0, 1.0) as f32,
+        };
+        Motion { still: self.still, now, dt, shimmer }
     }
 }
 
@@ -146,33 +174,42 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let motion = self.motion(ui.ctx());
         drag_window(ui);
+        self.start.poll();
+        let disk = match &self.screen {
+            Screen::Start => self.start.selected_disk(),
+            Screen::Scan { target, .. } => self.start.disk_of(&target.source),
+            Screen::Results(results) => self.start.disk_of(&results.target.source),
+        };
+        self.wave.aim(disk.as_ref().map(|d| used(d) as f32 / d.total.max(1) as f32));
+        let wave = &mut self.wave;
         let mut action = None;
         match &mut self.screen {
             Screen::Start => {
                 let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
                 action = match dropped {
                     Some(path) => Some(Action::Scan(Target::folder(path), View::Map)),
-                    None => self.start.show(ui, &self.engine, motion),
+                    None => self.start.show(ui, &self.engine, motion, wave),
                 };
             }
-            Screen::Scan { target, view, task } => {
-                if scan_screen(ui, target, &task.progress, motion) {
+            Screen::Scan { target, view, task, snake } => {
+                // A folder is only a part of the disk, so its size is not known.
+                let whole = disk.filter(|d| root(&target.source) == d.path);
+                let bytes = task.progress.bytes.load(Relaxed) as f32;
+                snake.swim(motion, whole.map(|d| bytes / used(&d).max(1) as f32));
+                if scan_screen(ui, target, &task.progress, snake, motion, wave) {
+                    target.log("stopped", "The user stopped the scan.");
                     action = Some(Action::Back);
                 } else if let Some(result) = task.poll() {
                     let denied = task.progress.denied.load(Relaxed);
                     let result = result
                         .unwrap_or_else(|| Err(io::Error::other("The scan stopped because of an internal error.")));
-                    let place = match &target.source {
-                        Source::Local(path) => path.to_string_lossy().into_owned(),
-                        Source::Remote(host, path) => format!("{}:{}", host.as_str(), path.display()),
-                    };
                     match &result {
-                        Ok(_) => ronus::log::event("scan", &place, "ok", &format!("{denied} items denied")),
-                        Err(error) => ronus::log::event("scan", &place, "error", &error.to_string()),
+                        Ok(_) => target.log("ok", &format!("{denied} items denied")),
+                        Err(error) => target.log("error", &error.to_string()),
                     }
                     match result {
                         Ok(tree) => {
-                            let results = Results::new(&self.engine, target.clone(), tree, denied, *view);
+                            let results = Results::new(&self.engine, target.clone(), tree, denied, *view, *snake);
                             self.screen = Screen::Results(Box::new(results));
                         }
                         Err(error) => {
@@ -188,7 +225,7 @@ impl eframe::App for App {
                     ui.ctx().request_repaint();
                 }
             }
-            Screen::Results(results) => action = results.show(ui, motion),
+            Screen::Results(results) => action = results.show(ui, motion, wave),
         }
         if let Some(action) = action {
             self.act(ui.ctx(), action);
@@ -228,44 +265,55 @@ fn drag_window(ui: &Ui) {
     }
 }
 
+fn root(source: &Source) -> &Path {
+    let (Source::Local(path) | Source::Remote(_, path)) = source;
+    path
+}
+
+fn used(disk: &Volume) -> u64 {
+    disk.total.saturating_sub(disk.free)
+}
+
 /// Divides the window into the black display and the chrome: left and right, or top and bottom if it is narrow.
-fn panes(ui: &mut Ui) -> (Rect, Ui) {
-    let all = ui.max_rect();
-    let (display, side) = if all.width() >= 840.0 {
+fn panes(all: Rect) -> (Rect, Rect) {
+    if all.width() >= 840.0 {
         all.split_left_right_at_x(all.left() + (all.width() * 0.54).round())
     } else {
         all.split_top_bottom_at_y(all.top() + (all.height() * 0.38).round())
-    };
-    ui.painter().rect_filled(display, 0, pixels::BLACK);
-    ui.painter().rect_filled(side, 0, theme::palette(ui).back);
-    let margin = vec2(24.0, if side.top() > all.top() { 12.0 } else { 24.0 });
-    let mut chrome = ui.new_child(UiBuilder::new().id_salt("chrome").max_rect(side.shrink2(margin)));
-    chrome.set_clip_rect(side);
-    (display, chrome)
+    }
 }
 
-/// The place of the spiral in the display, above the caption.
-fn ribbon_rect(display: Rect) -> Rect {
-    let mut rect = display.shrink(20.0);
-    rect.min.y += 12.0;
-    rect.max.y -= 64.0;
-    rect
+/// The chrome. `shift` moves only its picture, so the controls always work at their final place.
+fn chrome<R>(ui: &mut Ui, side: Rect, shift: f32, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut pane = ui.new_child(UiBuilder::new().id_salt("chrome").max_rect(side));
+    let top = if side.top() > ui.max_rect().top() { 12.0 } else { 24.0 };
+    pane.with_visual_transform(emath::TSTransform::from_translation(vec2(shift, 0.0)), |ui| {
+        ui.set_clip_rect(side);
+        ui.painter().rect_filled(side, 0, theme::palette(ui).back);
+        ui.scope_builder(UiBuilder::new().max_rect(side.shrink2(vec2(24.0, top))), content).inner
+    })
+    .inner
 }
 
 /// True if the user cancels.
-fn scan_screen(ui: &mut Ui, target: &Target, progress: &Progress, motion: Motion) -> bool {
+fn scan_screen(
+    ui: &mut Ui,
+    target: &Target,
+    progress: &Progress,
+    snake: &Snake,
+    motion: Motion,
+    wave: &mut Wave,
+) -> bool {
     let all = ui.max_rect();
     ui.painter().rect_filled(all, 0, pixels::BLACK);
-    let mut space = all;
-    space.max.y -= 110.0;
-    display::comet(ui, space, motion);
+    let slot = ui.painter().add(Shape::Noop);
+    snake.show(ui, snake_rect(all), motion, 0.0);
 
     let bytes = progress.bytes.load(Relaxed);
     let files = text::count(progress.files.load(Relaxed));
     let (number, unit) = text::size_parts(bytes);
     let detail = t("{n} files in {place}").replace("{n}", &files).replace("{place}", &target.name);
-    let corner = all.left_bottom() + vec2(32.0, -30.0);
-    display::caption(ui, corner, all.width() - 200.0, &number, unit, &detail);
+    let text = caption(ui, all.with_max_x(all.right() - 160.0), 4.0, DIGITS, &number, unit, &detail);
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
 
     let mut corner = ui.new_child(
@@ -278,5 +326,17 @@ fn scan_screen(ui: &mut Ui, target: &Target, progress: &Progress, motion: Motion
         node.set_label(format!("{} {unit}, {detail}", number));
         node.set_live(egui::accesskit::Live::Polite);
     });
-    theme::button(&mut corner, t("Stop")).clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+    let stop = theme::button(&mut corner, t("Stop"));
+    wave.paint(ui, slot, all, &[text, stop.rect], 0.36, motion);
+    stop.clicked() || ui.input(|i| i.key_pressed(Key::Escape))
 }
+
+/// The snake does not swim through the text below it.
+fn snake_rect(all: Rect) -> Rect {
+    all.with_max_y(all.bottom() - 110.0)
+}
+
+/// The color of the large numbers.
+const DIGITS: Color32 = Color32::from_rgb(255, 240, 200);
+/// The strength of the wave behind the ribbon.
+const BEHIND: f32 = 0.18;
