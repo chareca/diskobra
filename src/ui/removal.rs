@@ -114,6 +114,11 @@ pub fn status_text(items: &[Item]) -> String {
         .replace("{errors}", &text::count(errors as u64))
 }
 
+/// The connection to a host stopped, so nobody knows if the host removed the item.
+fn is_lost(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::TimedOut | io::ErrorKind::InvalidData)
+}
+
 pub const SYNCED: &str = "It is in the cloud. The removal also deletes it on your other devices.";
 
 impl State {
@@ -178,7 +183,7 @@ impl State {
                 };
                 item.status.store(status, Relaxed);
                 // If the connection stopped, the host can still remove this item. Do not start the next one.
-                let lost = matches!(&result, Err(e) if safe && e.kind() != io::ErrorKind::PermissionDenied);
+                let lost = matches!(&result, Err(e) if is_lost(e) || e.kind() == io::ErrorKind::NotConnected);
                 results.push(result);
                 if lost && matches!(source, Source::Remote(..)) {
                     break;
@@ -225,14 +230,18 @@ impl State {
                 }
                 Err(error) => {
                     let mut text = failure(&error);
-                    // Each error can come after the engine removed a part. The connection to a host can also stop after
-                    // the removal. Only the refusal of a file is certain.
-                    let started = item.kind == Removal::Permanent && item.status.load(Relaxed) != KEPT;
-                    let (is_dir, refused) = (item.found.is_dir, error.kind() == io::ErrorKind::PermissionDenied);
-                    if started && (is_dir || !refused) {
+                    // An error for a directory can come after the engine removed a part. The app does not know the result
+                    // of a lost connection, or of an item without a status after a panic.
+                    let (is_dir, status) = (item.found.is_dir, item.status.load(Relaxed));
+                    let part = is_dir && item.kind == Removal::Permanent && status != KEPT;
+                    if part || is_lost(&error) || status == WAITING {
                         uncertain = true;
-                        let part = t("A part of this item is possibly removed.");
-                        text = format!("{text}\n{}", if is_dir { part } else { t("This item is possibly removed.") });
+                        let note = if is_dir {
+                            t("A part of this item is possibly removed.")
+                        } else {
+                            t("This item is possibly removed.")
+                        };
+                        text = format!("{text}\n{note}");
                     }
                     errors.push((item.found.path.clone(), text));
                 }

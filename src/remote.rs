@@ -259,9 +259,9 @@ fn connection_error(stderr: &str) -> io::Error {
         ("timed out", "The host did not answer."),
     ];
     match known.iter().find(|(sign, _)| stderr.contains(sign)) {
-        Some((_, text)) => io::Error::other(*text),
-        None if stderr.is_empty() => io::Error::other("The host did not start the task."),
-        None => io::Error::other(stderr),
+        Some((_, text)) => io::Error::new(io::ErrorKind::NotConnected, *text),
+        None if stderr.is_empty() => io::Error::new(io::ErrorKind::NotConnected, "The host did not start the task."),
+        None => io::Error::new(io::ErrorKind::NotConnected, stderr),
     }
 }
 
@@ -366,7 +366,10 @@ fn run(
     match (started, ended) {
         (_, true) => Ok(stderr),
         _ if start.elapsed() > limit => Err(io::Error::new(io::ErrorKind::TimedOut, "The host did not answer.")),
-        (true, _) => Err(io::Error::other("The connection to the host stopped before the end of the task.")),
+        (true, _) => {
+            let text = "The connection to the host stopped before the end of the task.";
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, text))
+        }
         (false, _) => Err(connection_error(&stderr)),
     }
 }

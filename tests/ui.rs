@@ -611,8 +611,8 @@ fn a_panic_of_the_removal_keeps_the_known_results() {
     h.get_by_label("Move to Trash").click();
     wait(&mut h, "Removed 1 item, 6.10 GB");
     wait(&mut h, "stopped because of an internal error");
-    assert!(find(&h, "Scan again").is_some());
-    click(&mut h, "Done");
+    // Nobody knows if the other item is gone, so only a new scan closes the report.
+    assert!(find(&h, "Scan again").is_some() && find(&h, "Done").is_none());
     assert!(find(&h, "Select opt").is_none() && find(&h, "Select usr").is_some());
 }
 
@@ -650,13 +650,13 @@ fn a_failed_permanent_removal_of_a_folder_is_possibly_not_complete() {
 #[test]
 fn a_lost_answer_for_a_file_is_not_a_failed_removal() {
     for (error, title) in [
-        (std::io::ErrorKind::Other, "No removal is confirmed"),
+        (std::io::ErrorKind::ConnectionAborted, "No removal is confirmed"),
         (std::io::ErrorKind::PermissionDenied, "Nothing was removed"),
     ] {
         let mut engine = demo();
         engine.removal = |_, _| Removal::Permanent;
         engine.remove = match error {
-            std::io::ErrorKind::Other => |_, _, _| Err(std::io::Error::other("The connection stopped.")),
+            std::io::ErrorKind::ConnectionAborted => |_, _, _| Err(std::io::ErrorKind::ConnectionAborted.into()),
             _ => |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "This item is protected.")),
         };
         let mut h = scanned(engine);
@@ -670,7 +670,7 @@ fn a_lost_answer_for_a_file_is_not_a_failed_removal() {
         click(&mut h, "I understand");
         h.get_by_label("Delete permanently").click();
         wait(&mut h, title);
-        let uncertain = error == std::io::ErrorKind::Other;
+        let uncertain = error == std::io::ErrorKind::ConnectionAborted;
         assert_eq!(find(&h, "This item is possibly removed.").is_some(), uncertain);
         // The list can be old then, so each way to close the report starts a scan.
         assert_eq!(find(&h, "Done").is_none(), uncertain);
@@ -1206,7 +1206,7 @@ fn a_lost_connection_stops_the_removal() {
     let mut engine = demo();
     engine.remove = |_, _, _| {
         CALLS.fetch_add(1, Relaxed);
-        Err(std::io::Error::other("The connection stopped."))
+        Err(std::io::ErrorKind::ConnectionAborted.into())
     };
     let mut h = connected(engine);
     click(&mut h, "Scan / on pi@raspberry.example");
@@ -1220,6 +1220,24 @@ fn a_lost_connection_stops_the_removal() {
     wait(&mut h, "The removal stopped before 1 item.");
     assert!(find(&h, "can still be at work").is_some());
     assert_eq!(CALLS.load(Relaxed), 1);
+}
+
+#[test]
+fn an_item_that_is_gone_does_not_stop_the_removal() {
+    let mut engine = demo();
+    engine.remove = |_, item, _| {
+        if item.path.ends_with("opt") { Err(std::io::ErrorKind::NotFound.into()) } else { Ok(()) }
+    };
+    let mut h = connected(engine);
+    click(&mut h, "Scan / on pi@raspberry.example");
+    wait(&mut h, "Clean up");
+    click(&mut h, "Select opt");
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
+    wait(&mut h, "Removed 1 item, 1.40 GB");
 }
 
 #[test]
