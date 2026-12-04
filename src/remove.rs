@@ -290,14 +290,14 @@ struct Level {
 }
 
 /// Opens a directory of the item to remove its content.
-fn enter(parent: &OwnedFd, name: CString, stat: &libc::stat) -> io::Result<(OwnedFd, Level)> {
+fn enter(parent: &OwnedFd, name: CString, stat: &libc::stat, examine: bool) -> io::Result<(OwnedFd, Level)> {
     let dir = open_at(parent.as_raw_fd(), &name, libc::O_NOFOLLOW)?;
     let id = (stat.st_dev, stat.st_ino);
     let opened = stat_at(&dir, c".")?;
     if (opened.st_dev, opened.st_ino) != id {
         return Err(refused(CHANGED));
     }
-    if opened.st_mode & libc::S_IWUSR == 0 {
+    if !examine && opened.st_mode & libc::S_IWUSR == 0 {
         // Go makes such directories. If this fails, the removal of the first entry gives the error.
         // SAFETY: `fchmod` has no memory conditions.
         unsafe { libc::fchmod(dir.as_raw_fd(), (opened.st_mode & 0o7777) | libc::S_IWUSR) };
@@ -309,15 +309,19 @@ fn enter(parent: &OwnedFd, name: CString, stat: &libc::stat) -> io::Result<(Owne
 /// Removes an entry of an open directory and all its content. It does not follow links and does not enter a volume.
 /// It has only the current directory open and does not call itself, so the depth has no limit.
 /// The system has no removal by inode: a file that another process replaces after the last check is not safe.
-fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()> {
+/// With `examine`, it only opens all the directories, and removes nothing.
+fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat, examine: bool) -> io::Result<()> {
     let unlink = |dir: &OwnedFd, name: &CStr, flags| {
+        if examine {
+            return Ok(());
+        }
         // SAFETY: `name` ends with a zero.
         check(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
     };
     if !is_dir(stat) {
         return unlink(parent, name, 0);
     }
-    let (mut dir, top) = enter(parent, name.into(), stat)?;
+    let (mut dir, top) = enter(parent, name.into(), stat, examine)?;
     let mut levels = vec![top];
     while let Some(level) = levels.last_mut() {
         if let Some(entry) = level.entries.pop() {
@@ -326,7 +330,7 @@ fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()>
                 return Err(refused(VOLUME));
             }
             if is_dir(&found) {
-                let (inner, level) = enter(&dir, entry, &found)?;
+                let (inner, level) = enter(&dir, entry, &found, examine)?;
                 dir = inner;
                 levels.push(level);
             } else {
@@ -353,7 +357,9 @@ fn remove_at(parent: &OwnedFd, name: &CStr, stat: &libc::stat) -> io::Result<()>
 fn remove_without_download(found: &Found) -> io::Result<()> {
     let remove = || {
         crate::scan::forbid_downloads()?;
-        remove_at(&found.parent, &found.name, &found.stat)
+        // A part that cannot be opened stops the removal before the other parts are gone.
+        remove_at(&found.parent, &found.name, &found.stat, true)?;
+        remove_at(&found.parent, &found.name, &found.stat, false)
     };
     thread::scope(|s| s.spawn(remove).join())
         .unwrap_or_else(|_| Err(io::Error::other("The removal stopped because of an internal error.")))
@@ -384,22 +390,19 @@ fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -
         if removal_of(&path, home)? != confirmed {
             return Err(refused("The type of removal changed. Select the item again."));
         }
-        // The guard needs some time. Find the item again, immediately before the removal.
-        let found = Found::new(root, item)?;
-        if found.path()? != path {
-            return Err(refused(CHANGED));
-        }
-        Ok((found, path))
+        Ok(path)
     };
     let event = if confirmed == Removal::Trash { "trash" } else { "remove" };
     let target = item.path.to_string_lossy();
-    let (found, path) = examine().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
+    let path = examine().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
     // If the app stops during the removal, the log still shows it.
     crate::log::event(event, &target, "started", "");
-    let result = match confirmed {
+    // The guard and the log need some time. Find the item again, immediately before the removal.
+    let result = Found::new(root, item).and_then(|found| match confirmed {
+        _ if found.path()? != path => Err(refused(CHANGED)),
         Removal::Trash => move_to_trash(&path),
         Removal::Permanent => remove_without_download(&found),
-    };
+    });
     match &result {
         Ok(()) => crate::log::event(event, &target, "ok", ""),
         Err(e) => crate::log::event(event, &target, "error", &e.to_string()),
@@ -650,6 +653,18 @@ mod tests {
     }
 
     #[test]
+    fn removes_nothing_if_a_part_cannot_be_opened() {
+        let t = Temp::new("part");
+        let files: Vec<_> = (0..20).map(|n| t.file(&format!("home/.Trash/part/{n}"))).collect();
+        let closed = t.dir("home/.Trash/part/closed");
+        t.file("home/.Trash/part/closed/x");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        let result = t.remove(&t.0.join("home/.Trash/part"), Removal::Permanent);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err() && files.iter().all(|f| f.exists()));
+    }
+
+    #[test]
     fn removes_directories_that_the_owner_cannot_write() {
         let t = Temp::new("locked");
         t.file("home/.Trash/mod/sub/x");
@@ -677,7 +692,7 @@ mod tests {
         }
         drop(dir);
         let found = Found::new(&t.0, &t.item(&top)).unwrap();
-        let remove = || remove_at(&found.parent, &found.name, &found.stat).unwrap();
+        let remove = || remove_at(&found.parent, &found.name, &found.stat, false).unwrap();
         // A recursive removal needs more than this stack.
         std::thread::scope(|s| {
             std::thread::Builder::new().stack_size(128 << 10).spawn_scoped(s, remove).unwrap();

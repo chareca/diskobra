@@ -228,6 +228,7 @@ fn demo() -> Engine {
         remove: |_, _, _| Ok(()),
         is_unchanged: |_, _| true,
         icon: demo_icon,
+        reduce_motion: || false,
     }
 }
 
@@ -270,6 +271,17 @@ fn wait(h: &mut Harness<'static, App>, text: &str) {
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("the interface did not show {text:?}");
+}
+
+/// Waits for a thread of the test engine.
+fn until(ready: impl Fn() -> bool) {
+    for _ in 0..4000 {
+        if ready() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the thread is not ready");
 }
 
 /// Clicks the first widget with this text.
@@ -443,10 +455,17 @@ fn shows_each_error_and_keeps_the_item() {
 
 #[test]
 fn a_search_does_not_block_the_end_of_a_removal() {
+    static REMOVED: AtomicU64 = AtomicU64::new(0);
     let mut engine = demo();
+    // The search ends after the removal. If it ends before the confirmation, the dialog is built again.
     engine.cleanup = |_, _| {
+        until(|| REMOVED.load(Relaxed) == 1);
         std::thread::sleep(Duration::from_millis(150));
         Vec::new()
+    };
+    engine.remove = |_, _, _| {
+        REMOVED.store(1, Relaxed);
+        Ok(())
     };
     let mut h = scanned(engine);
     click(&mut h, "Select usr");
@@ -494,6 +513,212 @@ fn removes_a_duplicate_only_if_an_unchanged_copy_stays() {
 }
 
 #[test]
+fn a_removal_waits_for_the_search_for_duplicates() {
+    static GO: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.duplicates = |tree, _| {
+        until(|| GO.load(Relaxed) == 1);
+        (demo().duplicates)(tree, &engine::Progress::default())
+    };
+    let mut h = scanned(engine);
+    h.get_by_label("Duplicates").click();
+    h.run_steps(3);
+    click(&mut h, "Find duplicates");
+    h.get_by_label("Large files").click();
+    wait(&mut h, "Patagonia");
+    for copy in 0..2 {
+        h.get_all_by_label("Select Interview, camera B.mov, 14.90 GB").nth(copy).unwrap().click();
+        h.run_steps(3);
+    }
+    h.get_by_label("2 items · 29.80 GB");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Diskobra waits for the search for duplicates");
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(find(&h, "Remove 2 items").is_none());
+    // The user can cancel, and then ask again.
+    click(&mut h, "Cancel");
+    h.get_by_label("2 items · 29.80 GB");
+    click(&mut h, "Remove…");
+    GO.store(1, Relaxed);
+    wait(&mut h, "Remove 1 item, 14.90 GB?");
+}
+
+#[test]
+fn removes_a_folder_only_if_an_unchanged_copy_of_its_duplicates_stays() {
+    let mut engine = demo();
+    engine.remove = |_, item, _| {
+        assert!(!item.path.ends_with("Downloads"), "the copy outside the folder changed");
+        Ok(())
+    };
+    engine.is_unchanged = |_, item| !item.path.ends_with("Movies/Old trailers/Teaser.mov");
+    let mut h = with_duplicates(engine);
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    for folder in ["Users, ", "demo, "] {
+        open(&h, folder);
+        h.run_steps(3);
+    }
+    click(&mut h, "Select Downloads");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Nothing was removed");
+    wait(&mut h, "did not find an unchanged copy");
+}
+
+#[test]
+fn the_dialog_gets_the_risks_of_a_search_that_ends_later() {
+    static GO: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.apps = |tree, home| {
+        until(|| GO.load(Relaxed) == 1);
+        (demo().apps)(tree, home)
+    };
+    let mut h = scanned(engine);
+    h.get_by_label("Apps").click();
+    h.run_steps(3);
+    h.get_by_label("Map").click();
+    h.run_steps(3);
+    click(&mut h, "Select Users");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    assert!(find(&h, "Risky: Users. The names").is_none());
+    GO.store(1, Relaxed);
+    wait(&mut h, "Risky: Users. The names");
+}
+
+#[test]
+fn a_panic_of_the_removal_keeps_the_known_results() {
+    let mut engine = demo();
+    engine.remove = |_, item, _| {
+        assert!(item.path.ends_with("opt"), "the test stops the removal here");
+        Ok(())
+    };
+    let mut h = scanned(engine);
+    click(&mut h, "Select opt");
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    h.get_by_label("Move to Trash").click();
+    wait(&mut h, "Removed 1 item, 6.10 GB");
+    wait(&mut h, "stopped because of an internal error");
+    assert!(find(&h, "Scan again").is_some());
+    click(&mut h, "Done");
+    assert!(find(&h, "Select opt").is_none() && find(&h, "Select usr").is_some());
+}
+
+#[test]
+fn a_failed_permanent_removal_of_a_folder_is_possibly_not_complete() {
+    const PART: &str = "A part of this item is possibly removed.";
+    for (kind, error, expected) in [
+        (Removal::Permanent, std::io::ErrorKind::Other, true),
+        (Removal::Permanent, std::io::ErrorKind::PermissionDenied, false),
+        (Removal::Trash, std::io::ErrorKind::Other, false),
+    ] {
+        let mut engine = demo();
+        engine.removal = if kind == Removal::Trash { |_, _| Removal::Trash } else { |_, _| Removal::Permanent };
+        engine.remove = match error {
+            std::io::ErrorKind::Other => |_, _, _| Err(std::io::Error::other("The disk does not answer.")),
+            // The engine refused the item before it removed something.
+            _ => |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "This item is protected.")),
+        };
+        let mut h = scanned(engine);
+        click(&mut h, "Select opt");
+        click(&mut h, "Remove…");
+        wait(&mut h, "Cancel");
+        if kind == Removal::Permanent {
+            click(&mut h, "I understand");
+        }
+        let button = if kind == Removal::Trash { "Move to Trash" } else { "Delete permanently" };
+        h.get_by_label(button).click();
+        wait(&mut h, "Nothing was removed");
+        assert_eq!(find(&h, PART).is_some(), expected, "{kind:?} {error:?}");
+        assert!(find(&h, "Scan again").is_some());
+    }
+}
+
+#[test]
+fn a_group_that_is_partly_selected_has_a_mixed_checkbox() {
+    let mut h = scanned(demo());
+    h.get_by_label("Clean up").click();
+    wait(&mut h, "App caches");
+    click(&mut h, "App caches, ");
+    click(&mut h, "Select com.example.maps");
+    let group = h.get_by_label_contains("Select App caches").accesskit_node().toggled();
+    assert_eq!(group, Some(eframe::egui::accesskit::Toggled::Mixed));
+}
+
+#[test]
+fn a_folder_path_keeps_its_spaces() {
+    let mut engine = demo();
+    engine.scan = |source, _| {
+        assert_eq!(*source, Source::Local("/Users/demo/Music ".into()));
+        Ok(demo_tree())
+    };
+    let mut h = harness(engine, vec2(1180.0, 900.0), Theme::Dark, None);
+    wait(&mut h, "Macintosh HD");
+    h.get_by_role_and_label(Role::TextInput, "Folder").focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Folder").type_text("~/Music ");
+    h.run_steps(2);
+    click(&mut h, "Scan folder");
+    wait(&mut h, "Clean up");
+}
+
+#[test]
+fn an_old_refresh_does_not_replace_a_new_connection() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static GO: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.connect = |_| {
+        let free = match CALLS.fetch_add(1, Relaxed) {
+            0 => 41,
+            1 => {
+                until(|| GO.load(Relaxed) == 1);
+                7
+            }
+            _ => 52,
+        };
+        Ok(vec![disk("/", "/", 64, free, Kind::Remote)])
+    };
+    let mut h = connected(engine);
+    click(&mut h, "Scan / on pi");
+    wait(&mut h, "Clean up");
+    click(&mut h, "Select opt");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
+    wait(&mut h, "Removed 1 item");
+    click(&mut h, "Done");
+    click(&mut h, "‹ Disks");
+    h.get_by_label("pi@raspberry.example").click();
+    wait(&mut h, "52 GB free");
+    GO.store(1, Relaxed);
+    for _ in 0..40 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(find(&h, "52 GB free").is_some() && find(&h, ", 7 GB free").is_none());
+}
+
+#[test]
+fn reads_the_motion_setting_again_when_the_window_gets_the_focus() {
+    let mut engine = demo();
+    engine.reduce_motion = || true;
+    let mut h = harness(engine, vec2(1180.0, 760.0), Theme::Dark, None);
+    h.state_mut().still = false;
+    h.run_steps(2);
+    assert!(!h.state().still);
+    h.event(eframe::egui::Event::WindowFocused(true));
+    h.run_steps(2);
+    assert!(h.state().still);
+}
+
+#[test]
 fn warns_about_the_folders_around_all_the_copies() {
     let mut h = with_duplicates(demo());
     h.get_by_label("Map").click();
@@ -531,6 +756,7 @@ fn stop_keeps_the_other_items() {
     wait(&mut h, "Cancel");
     h.get_by_label("Move to Trash").click();
     wait(&mut h, "Removing: 0 of 2");
+    until(|| CALLS.load(Relaxed) == 1);
     click(&mut h, "Stop");
     CONTINUE.store(1, Relaxed);
     wait(&mut h, "Removed 1 item, 6.10 GB");
@@ -892,6 +1118,7 @@ fn stop_keeps_the_other_items_of_an_ssh_disk() {
     click(&mut h, "I understand");
     h.get_by_label("Delete permanently").click();
     wait(&mut h, "Removing: 0 of 2");
+    until(|| CALLS.load(Relaxed) == 1);
     click(&mut h, "Stop");
     CONTINUE.store(1, Relaxed);
     wait(&mut h, "You stopped before 1 item.");

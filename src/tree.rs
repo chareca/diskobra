@@ -43,6 +43,7 @@ struct Node {
     is_dir: bool,
     removed: bool,
     cloud: bool,
+    unread: bool,
 }
 
 /// A scanner adds the nodes with `push`, parents first. Then it calls `finish`.
@@ -76,6 +77,7 @@ impl Tree {
             is_dir: entry.is_dir,
             removed: false,
             cloud: false,
+            unread: false,
         });
         self.names.extend_from_slice(name);
         id
@@ -93,6 +95,11 @@ impl Tree {
         self.nodes[id as usize].cloud = true;
     }
 
+    /// Call this before `finish`: the scan could not read all the content of this directory.
+    pub fn set_unread(&mut self, id: NodeId) {
+        self.nodes[id as usize].unread = true;
+    }
+
     /// Adds the sizes to the parents and puts the largest children first.
     pub fn finish(&mut self) {
         // A growing list can keep twice the memory that it needs.
@@ -100,13 +107,14 @@ impl Tree {
         self.names.shrink_to_fit();
         // A parent always has a lower ID than its children.
         for id in (1..self.nodes.len()).rev() {
-            let (size, files, cloud, parent) = {
+            let (size, files, cloud, unread, parent) = {
                 let n = &self.nodes[id];
-                (n.size, n.files, n.cloud, n.parent as usize)
+                (n.size, n.files, n.cloud, n.unread, n.parent as usize)
             };
             self.nodes[parent].size += size;
             self.nodes[parent].files += files;
             self.nodes[parent].cloud |= cloud;
+            self.nodes[parent].unread |= unread;
         }
         let mut children = Vec::new();
         for id in 0..self.nodes.len() as NodeId {
@@ -158,6 +166,12 @@ impl Tree {
     /// True if this node, or something in it, is only in the cloud. It is not empty, also if its size is 0.
     pub fn is_in_cloud(&self, id: NodeId) -> bool {
         self.node(id).cloud
+    }
+
+    /// True if the scan could not read all the content of this directory. Nobody knows if it is safe to remove. This
+    /// stays true until the next scan.
+    pub fn is_unread(&self, id: NodeId) -> bool {
+        self.node(id).unread
     }
 
     pub fn is_removed(&self, id: NodeId) -> bool {
@@ -271,6 +285,19 @@ mod tests {
         assert!(t.is_in_cloud(document) && t.is_in_cloud(drive) && !t.is_in_cloud(local));
         t.remove(&[document]);
         assert!(!t.is_in_cloud(drive) && !t.is_in_cloud(Tree::ROOT));
+    }
+
+    #[test]
+    fn a_directory_around_unread_content_is_unread() {
+        let mut t = Tree::new(Path::new("/r"));
+        let add = |t: &mut Tree, parent| {
+            t.push(parent, &Entry { name: OsStr::new("n"), size: 0, modified: 1, inode: 1, is_dir: true })
+        };
+        let (data, other) = (add(&mut t, Tree::ROOT), add(&mut t, Tree::ROOT));
+        let secret = add(&mut t, data);
+        t.set_unread(secret);
+        t.finish();
+        assert!(t.is_unread(secret) && t.is_unread(data) && !t.is_unread(other));
     }
 
     #[test]

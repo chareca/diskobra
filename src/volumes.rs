@@ -40,16 +40,26 @@ pub(crate) fn mounted() -> Vec<PathBuf> {
 /// The mount table of the kernel. The kernel does not ask the file systems, so a dead network share cannot block it.
 fn table() -> Vec<libc::statfs> {
     // SAFETY: a null buffer asks only for the number of volumes.
-    let count = unsafe { libc::getfsstat(null_mut(), 0, libc::MNT_NOWAIT) }.max(0) as usize;
-    // Some volumes can appear between the two calls.
-    let mut table = Vec::<libc::statfs>::with_capacity(count + 16);
-    let bytes = (table.capacity() * size_of::<libc::statfs>()) as c_int;
+    let mut capacity = unsafe { libc::getfsstat(null_mut(), 0, libc::MNT_NOWAIT) }.max(0) as usize;
+    loop {
+        // Some volumes can appear between the two calls.
+        capacity += 16;
+        if let Some(table) = read_table(capacity) {
+            return table;
+        }
+    }
+}
+
+/// The result is `None` if the buffer is full, because then some volumes can be missing.
+fn read_table(capacity: usize) -> Option<Vec<libc::statfs>> {
+    let mut table = Vec::<libc::statfs>::with_capacity(capacity);
+    let bytes = (capacity * size_of::<libc::statfs>()) as c_int;
     // SAFETY: the kernel writes a maximum of `bytes` bytes, and returns the number of the structures that it wrote.
     unsafe {
         let written = libc::getfsstat(table.as_mut_ptr(), bytes, libc::MNT_NOWAIT).max(0) as usize;
-        table.set_len(written.min(table.capacity()));
+        table.set_len(written.min(capacity));
     }
-    table
+    (table.len() < capacity).then_some(table)
 }
 
 fn bytes(text: &[c_char]) -> &[u8] {
@@ -177,6 +187,12 @@ unsafe fn is_true(path: &Path, is_directory: bool, key: *const c_void) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_table_is_not_complete() {
+        let count = table().len();
+        assert!(read_table(1).is_none() && read_table(count + 16).is_some_and(|t| !t.is_empty()));
+    }
 
     #[test]
     fn startup_volume_is_first_and_system_volumes_are_hidden() {

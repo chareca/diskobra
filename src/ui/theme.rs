@@ -194,7 +194,11 @@ pub enum Check {
 pub fn check(ui: &mut Ui, id: Id, enabled: bool, state: Check, label: &str, rect: Rect) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let response = ui.interact(rect, id, sense);
-    response.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, state == Check::On, label));
+    response.widget_info(|| match state {
+        // Without a value, the state is mixed.
+        Check::Some => WidgetInfo::labeled(Role::CheckBox, enabled, label),
+        _ => WidgetInfo::selected(Role::CheckBox, enabled, state == Check::On, label),
+    });
     let p = palette(ui);
     let side = if response.is_pointer_button_down_on() { 13.0 } else { 15.0 };
     let square = Rect::from_center_size(rect.center(), vec2(side, side));

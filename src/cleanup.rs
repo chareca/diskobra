@@ -156,7 +156,7 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
     let homes: Vec<_> = match home {
         Some(home) => vec![home.to_owned()],
         None if root.parent() == Some(Path::new("/home")) || root == Path::new("/root") => vec![root.to_owned()],
-        None => inside(&root.join("home")).into_iter().map(|h| tree.path(h)).chain([root.join("root")]).collect(),
+        None => inside(Path::new("/home")).into_iter().map(|h| tree.path(h)).chain(["/root".into()]).collect(),
     };
     for home in &homes {
         tools.extend(nodes(home, TOOL_CACHE_PATHS));
@@ -172,13 +172,14 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
             let name = tree.name(node).to_string_lossy();
             if is_one_of(tree, node, TOOL_CACHES) {
                 tools.push(node);
-            } else if name == "Google" {
+            } else if is_one_of(tree, node, &["Google"]) {
                 // Android Studio keeps the local history in its cache.
-                let is_studio = |&n: &NodeId| tree.name(n).to_string_lossy().starts_with("AndroidStudio");
+                let is_studio =
+                    |&n: &NodeId| tree.name(n).to_string_lossy().to_lowercase().starts_with("androidstudio");
                 let (studio, other): (Vec<_>, Vec<_>) = tree.children(node).partition(is_studio);
                 doubtful.extend(studio);
                 caches.extend(other);
-            } else if DOUBTFUL_CACHES.contains(&&*name) || name.to_lowercase().contains("com.apple") {
+            } else if is_one_of(tree, node, DOUBTFUL_CACHES) || name.to_lowercase().contains("com.apple") {
                 doubtful.push(node);
             } else {
                 caches.push(node);
@@ -239,11 +240,11 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
             nodes(&library, &["Containers/com.docker.docker/Data/vms"]),
         );
     } else {
-        let packages = inside(&root.join("var/cache/apt/archives"));
+        let packages = inside(Path::new("/var/cache/apt/archives"));
         let is_package = |&n: &NodeId| extension(tree, n).is_some_and(|e| e == "deb");
         let packages = packages.into_iter().filter(is_package).collect();
         add("System package downloads", "The system downloads these files again when it needs them.", true, packages);
-        let mut logs = inside(&root.join("var/log"));
+        let mut logs = inside(Path::new("/var/log"));
         let mut next = 0;
         while let Some(&node) = logs.get(next) {
             logs.extend(tree.children(node));
@@ -357,9 +358,19 @@ pub(crate) fn walk(tree: &Tree, min_size: u64, mut visit: impl FnMut(NodeId)) {
 /// Makes the groups safe to remove together:
 /// - Each node is in one group only, and no node is inside another node.
 /// - A certain node does not contain a doubtful node.
+/// - The scan read all the content of a certain node, and all of it is on the disk.
 ///
 /// Small nodes and empty groups go away. The largest nodes are first.
 pub(crate) fn tidy(tree: &Tree, mut groups: Vec<Group>, min_size: u64) -> Vec<Group> {
+    let is_unknown = |n: &mut NodeId| tree.is_unread(*n) || tree.is_in_cloud(*n);
+    let certain = groups.iter_mut().filter(|g| g.certain);
+    let unknown = certain.flat_map(|g| g.nodes.extract_if(.., is_unknown).collect::<Vec<_>>()).collect();
+    groups.push(Group {
+        title: "Files not fully examined".into(),
+        note: "The scan could not read all of these files, or some of them are only in the cloud.".into(),
+        certain: false,
+        nodes: unknown,
+    });
     let doubtful = groups.iter().filter(|g| !g.certain).flat_map(|g| &g.nodes);
     let mixed: HashSet<_> = doubtful.clone().flat_map(|&n| ancestors(tree, n)).collect();
     let doubtful: HashSet<_> = doubtful.copied().collect();
@@ -469,7 +480,7 @@ mod tests {
                 ("Users/demo/Library/Caches/com.foo.app/a", 5),
                 ("Users/demo/Library/Caches/tiny/a", 0),
                 ("Users/demo/Library/Caches/com.apple.bird/a", 5),
-                ("Users/demo/Library/Caches/JetBrains/LocalHistory", 5),
+                ("Users/demo/Library/Caches/jetbrains/LocalHistory", 5),
                 ("Users/demo/Library/Caches/Google/Chrome/a", 5),
                 ("Users/demo/Library/Caches/Google/AndroidStudio2025/a", 5),
                 ("Users/demo/Library/Caches/Homebrew/a", 5),
@@ -497,8 +508,8 @@ mod tests {
                 false,
                 home(&[
                     "Library/Caches/Google/AndroidStudio2025",
-                    "Library/Caches/JetBrains",
-                    "Library/Caches/com.apple.bird"
+                    "Library/Caches/com.apple.bird",
+                    "Library/Caches/jetbrains"
                 ])
             )
         );
@@ -570,6 +581,12 @@ mod tests {
         assert_eq!(get("System package downloads"), (true, vec!["/var/cache/apt/archives/a.deb".into()]));
         let logs = vec!["/var/log/syslog.1".into(), "/var/log/nginx/access.log.2.gz".into()];
         assert_eq!(get("Old system logs"), (false, logs));
+
+        // A backup of a different system is not a cache of this system.
+        let entries = [("var/cache/apt/archives/a.deb", 5), ("var/log/syslog.1", 5), ("home/pi/.cache/pip/a", 5)];
+        assert!(find(&sample("/mnt/backup", &entries), None).is_empty());
+        let groups = find(&sample("/var", &[("cache/apt/archives/a.deb", 5)]), None);
+        assert_eq!(groups.len(), 1);
     }
 
     #[test]
@@ -583,6 +600,17 @@ mod tests {
         let nodes = vec![id("a"), id("a/d"), id("e"), id("e"), id("small")];
         let groups = tidy(&tree, vec![group(true, vec![id("a/b"), id("e")]), group(false, nodes)], 1);
         assert_eq!(groups, [group(false, vec![id("a"), id("e")])]);
+    }
+
+    #[test]
+    fn a_node_that_the_scan_did_not_read_is_not_certain() {
+        let mut tree = sample("/r", &[("a/b", 5), ("c/d", 5), ("e/f", 5)]);
+        let [a, c, e] = ["/r/a", "/r/c", "/r/e"].map(|p| tree.find(Path::new(p)).unwrap());
+        tree.set_unread(a);
+        tree.set_cloud(c);
+        let groups = tidy(&tree, vec![group(true, vec![a, c, e])], 1);
+        let groups: Vec<_> = groups.iter().map(|g| (g.certain, g.nodes.clone())).collect();
+        assert_eq!(groups, [(true, vec![e]), (false, vec![a, c])]);
     }
 
     #[test]

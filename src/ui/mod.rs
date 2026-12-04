@@ -25,6 +25,7 @@ use engine::remote::Host;
 use engine::remove::Removal;
 use engine::volumes::Volume;
 use engine::{Group, NodeId, Progress, Source, Tree};
+use objc2_app_kit::NSWorkspace;
 use results::{Results, View};
 use settings::Settings;
 pub use settings::request as open_settings;
@@ -52,6 +53,8 @@ pub struct Engine {
     pub remove: fn(&Source, &engine::Item, Removal) -> io::Result<()>,
     pub is_unchanged: fn(&Source, &engine::Item) -> bool,
     pub icon: icons::Load,
+    /// The user asked macOS for less motion.
+    pub reduce_motion: fn() -> bool,
 }
 
 impl Default for Engine {
@@ -70,6 +73,7 @@ impl Default for Engine {
             remove: Source::remove,
             is_unchanged: Source::is_unchanged,
             icon: engine::icon::load,
+            reduce_motion: || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
         }
     }
 }
@@ -142,8 +146,8 @@ impl App {
             skin,
             settings: Settings::default(),
             start: Start::new(&cc.egui_ctx, &engine, hosts),
+            still: (engine.reduce_motion)(),
             engine,
-            still: false,
             zoom: None,
             last_input: 0.0,
             wave: Wave::default(),
@@ -184,6 +188,9 @@ impl App {
 
     fn motion(&mut self, ctx: &Context) -> Motion {
         let now = ctx.input(|i| i.time);
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            self.still = (self.engine.reduce_motion)();
+        }
         let active = ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving());
         let away = ctx.input(|i| i.viewport().focused == Some(false) || i.viewport().visible() == Some(false));
         // While the user is away, the time of the animations stops.

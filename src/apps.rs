@@ -18,6 +18,7 @@ use std::os::macos::fs::MetadataExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -346,6 +347,8 @@ struct Evidence {
     items: Vec<Item>,
     /// The tree contains the home directory and the `Applications` directory of the same disk.
     complete: bool,
+    /// The application groups of all the installed apps are known.
+    signatures_read: bool,
 }
 
 /// The installed apps, largest first.
@@ -370,17 +373,7 @@ fn with_large_stack<T: Default + Send>(work: impl FnOnce() -> T + Send) -> T {
 fn find_installed(tree: &Tree, home: &Path) -> Vec<App> {
     let root = Path::new(tree.name(Tree::ROOT));
     let mut evidence = Evidence::new(tree, home);
-    let mut nodes = HashSet::new();
-    for dir in [root.join("Applications"), home.join("Applications")] {
-        for id in tree.find(&dir).iter().flat_map(|&d| tree.children(d)).filter(|&c| tree.is_dir(c)) {
-            if is_app(tree, id) {
-                nodes.insert(id);
-            } else {
-                nodes.extend(tree.children(id).filter(|&c| is_app(tree, c)));
-            }
-        }
-    }
-    let mut apps: Vec<_> = nodes.into_iter().filter_map(|node| evidence.app(tree, node)).collect();
+    let mut apps: Vec<_> = app_nodes(tree, home).into_iter().filter_map(|node| evidence.app(tree, node)).collect();
     apps.sort_by_key(|app| (Reverse(tree.size(app.node)), app.node));
     if evidence.complete && tree.find(&root.join("private/var/db/receipts")).is_some() {
         evidence.add_receipts(tree, root);
@@ -439,15 +432,37 @@ fn find_installed(tree: &Tree, home: &Path) -> Vec<App> {
     apps
 }
 
+/// The apps in the `Applications` directories, and in the folders there.
+fn app_nodes(tree: &Tree, home: &Path) -> HashSet<NodeId> {
+    let root = Path::new(tree.name(Tree::ROOT));
+    let mut nodes = HashSet::new();
+    // The root of the tree can be the last or the second one.
+    for dir in [root.join("Applications"), home.join("Applications"), "/Applications".into()] {
+        for id in tree.find(&dir).iter().flat_map(|&d| tree.children(d)).filter(|&c| tree.is_dir(c)) {
+            if is_app(tree, id) {
+                nodes.insert(id);
+            } else {
+                nodes.extend(tree.children(id).filter(|&c| is_app(tree, c)));
+            }
+        }
+    }
+    nodes
+}
+
 /// The reason for the group of an item that exact evidence connects to `users` apps.
 fn reason(tree: &Tree, evidence: &Evidence, item: &Item, users: usize) -> usize {
     // An installer can also use the directory of its developer, where other apps have data.
     let is_general = || item.place == Place::AllUsers && tree.is_dir(item.node) && !item.id.contains('.');
+    // An app with a signature that nobody can read can also use the container.
+    let is_unclear_group = || {
+        let parent = tree.parent(item.node);
+        !evidence.signatures_read && parent.is_some_and(|p| lower_name(tree, p) == "group containers")
+    };
     match item.place {
         Place::Cloud => CLOUD,
         Place::Command => COMMAND,
         Place::Homebrew => HOMEBREW,
-        _ if users > 1 || is_general() => SHARED,
+        _ if users > 1 || is_general() || is_unclear_group() => SHARED,
         Place::AllUsers => ALL_USERS,
         Place::PlugIn => PLUG_IN,
         Place::Names | Place::Hidden => SIMILAR,
@@ -468,10 +483,9 @@ fn can_contain_work(tree: &Tree, node: NodeId) -> bool {
             }
             continue;
         }
-        // A container has these links to the home directory.
-        let is_link = ["desktop", "downloads", "movies", "music", "pictures"].contains(&&*name);
         let is_system = name == ".ds_store" || name == ".com.apple.containermanagerd.metadata.plist";
-        if !is_link && !is_system && !name.ends_with(".log") {
+        // A container has links to directories of the user. Their removal does not remove the directories.
+        if !is_system && !name.ends_with(".log") && tree.path(id).read_link().is_err() {
             return true;
         }
     }
@@ -608,15 +622,35 @@ impl Evidence {
                     tree.name(a) == ".Trash" || (tree.name(a) == "System" && tree.parent(a) == Some(Tree::ROOT))
                 })
         };
+        let signatures_read = AtomicBool::new(true);
+        let fail = |id: NodeId| {
+            if ancestors(tree, id).any(|a| tree.name(a) == "Applications") {
+                signatures_read.store(false, Relaxed);
+            }
+        };
         let read = |id: NodeId| {
             let path = tree.path(id);
-            let file = ["Contents/Info.plist", "Info.plist"].iter().find_map(|p| tree.find(&path.join(p)))?;
-            let mut info = parse_info(&read_plist(&tree.path(file)).ok()?);
+            let file = ["Contents/Info.plist", "Info.plist"].iter().find_map(|p| tree.find(&path.join(p)));
+            if file.is_none() && tree.is_unread(id) {
+                fail(id);
+            }
+            let Ok(plist) = read_plist(&tree.path(file?)) else {
+                fail(id);
+                return None;
+            };
+            let mut info = parse_info(&plist);
             let program = info
                 .executable
                 .as_ref()
                 .and_then(|e| tree.find(&path.join("Contents/MacOS").join(e)).or_else(|| tree.find(&path.join(e))));
-            if let Some(signed) = program.and_then(|p| entitlements(&open(&tree.path(p)).ok()?)) {
+            let signed = match program {
+                Some(program) => open(&tree.path(program)).ok().and_then(|file| entitlements(&file)),
+                None => (!tree.is_unread(id)).then_some(None),
+            };
+            if signed.is_none() {
+                fail(id);
+            }
+            if let Some(signed) = signed.flatten() {
                 let texts = |keys: &[&str]| {
                     let value = |k: &&str| signed.as_dictionary()?.get(k);
                     keys.iter().flat_map(|k| texts(value(k))).filter(|id| is_bundle_id(id)).collect()
@@ -644,7 +678,8 @@ impl Evidence {
         let complete = root != home
             && tree.find(&home.join("Library")).is_some()
             && applications.is_some_and(|d| tree.children(d).any(|c| info.contains_key(&c)));
-        let mut evidence = Self { info, users, items: Vec::new(), complete };
+        let mut evidence =
+            Self { info, users, items: Vec::new(), complete, signatures_read: signatures_read.into_inner() };
         evidence.add_items(tree, root, home);
         evidence
     }
@@ -1009,7 +1044,12 @@ fn reported_app(path: &Path) -> Option<String> {
 
 /// The entitlements in the code signature of a program. The constants are from `mach-o/loader.h`, `mach-o/fat.h` and
 /// `cs_blobs.h`. This does not make sure that the signature is valid.
-fn entitlements(file: &File) -> Option<plist::Value> {
+///
+/// `None` if the data is damaged or not readable, and `Some(None)` if the program has no entitlements.
+fn entitlements(file: &File) -> Option<Option<plist::Value>> {
+    if file.metadata().ok()?.len() < 28 {
+        return Some(None);
+    }
     let read = |offset: u64, length: u64| {
         let mut data = vec![0; usize::try_from(length).ok().filter(|&l| l <= MAX_PLIST as usize)?];
         file.read_exact_at(&mut data, offset).ok().map(|()| data)
@@ -1028,12 +1068,15 @@ fn entitlements(file: &File) -> Option<plist::Value> {
     let header_size = match little(&header, 0)? {
         0xfeed_facf => 32,
         0xfeed_face => 28,
-        _ => return None,
+        _ => return Some(None),
     };
     let commands = read(base.checked_add(header_size)?, little(&header, 20)?.into())?;
     let mut at = 0;
-    while little(&commands, at)? != 0x1d {
+    while at != commands.len() && little(&commands, at)? != 0x1d {
         at = at.checked_add(little(&commands, at + 4)? as usize).filter(|&next| next > at)?;
+    }
+    if at == commands.len() {
+        return Some(None);
     }
     let signature = base.checked_add(little(&commands, at + 8)?.into())?;
     let start = read(signature, 12)?;
@@ -1041,11 +1084,15 @@ fn entitlements(file: &File) -> Option<plist::Value> {
         return None;
     }
     let index = read(signature.checked_add(12)?, u64::from(big(&start, 8)?) * 8)?;
-    let entry = index.as_chunks::<8>().0.iter().find(|entry| big(*entry, 0) == Some(5))?;
+    let find = |kind| index.as_chunks::<8>().0.iter().find(|entry| big(*entry, 0) == Some(kind));
+    let Some(entry) = find(5) else {
+        // Kind 7 has the same data in a format that this function does not read.
+        return find(7).is_none().then_some(None);
+    };
     let blob = signature.checked_add(big(entry, 4)?.into())?;
     let start = read(blob, 8)?;
     let length = u64::from(big(&start, 4)?).checked_sub(8).filter(|_| big(&start, 0) == Some(0xfade_7171))?;
-    parse_plist(read(blob.checked_add(8)?, length)?).ok()
+    parse_plist(read(blob.checked_add(8)?, length)?).ok().map(Some)
 }
 
 #[cfg(test)]
@@ -1247,6 +1294,47 @@ mod tests {
         assert_eq!(disk.app("com.acme.One"), expect(&[both, cloud]));
         assert_eq!(disk.app("com.acme.Two"), expect(&[both]));
         assert_eq!(disk.app("com.acme.Three"), expect(&[("App data", &["Group Containers/AB12345678.odd"])]));
+    }
+
+    #[test]
+    fn a_group_container_is_not_certain_if_a_signature_is_damaged() {
+        let disk = Disk::new("damaged");
+        for name in ["One", "Two"] {
+            disk.bundle(&format!("Applications/{name}.app"), &format!("com.acme.{name}"), name, "");
+        }
+        disk.sign("Applications/One.app", &[("com.apple.security.application-groups", "group.acme.one")]);
+        disk.library(&["Group Containers/group.acme.one/Library/Caches/a"]);
+        let container: &[&str] = &["Group Containers/group.acme.one"];
+        assert_eq!(disk.app("com.acme.One"), expect(&[("App data", container)]));
+
+        let program = fs::read(disk.0.join("Applications/One.app/Contents/MacOS/program")).unwrap();
+        let damaged = disk.0.join("Applications/Two.app/Contents/MacOS/program");
+        fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+        fs::write(&damaged, &program[..program.len() / 2]).unwrap();
+        assert_eq!(disk.app("com.acme.One"), expect(&[("Shared data", container)]));
+        // A script has no signature.
+        fs::write(&damaged, "#!/bin/sh\necho 'this program is a script'\n").unwrap();
+        assert_eq!(disk.app("com.acme.One"), expect(&[("App data", container)]));
+    }
+
+    #[test]
+    fn only_a_real_link_is_not_work_of_the_user() {
+        let disk = Disk::new("work");
+        disk.bundle("Applications/Foo.app", "com.acme.foo", "Foo", "");
+        disk.link("Users/n/Library/Containers/com.acme.foo/Data/Downloads", "../../../../Downloads");
+        let container: &[&str] = &["Containers/com.acme.foo"];
+        assert_eq!(disk.app("com.acme.foo"), expect(&[("App data", container)]));
+        disk.library(&["Containers/com.acme.foo/Data/Movies"]);
+        assert_eq!(disk.app("com.acme.foo"), expect(&[("Documents and data", container)]));
+    }
+
+    #[test]
+    fn the_root_can_be_the_applications_directory() {
+        let entries = [("Foo.app/Contents/a", 1), ("Folder/Bar.app/a", 1), ("Other/a", 1)];
+        let home = Path::new("/Users/n");
+        for (root, count) in [("/Applications", 2), ("/Users/n/Applications", 2), ("/Volumes/x", 0)] {
+            assert_eq!(app_nodes(&crate::cleanup::sample(root, &entries), home).len(), count, "{root}");
+        }
     }
 
     #[test]
@@ -1455,12 +1543,13 @@ mod tests {
             [levels + 1, 0, table].iter().for_each(|&n| data.extend(u64::from(n).to_be_bytes()));
             data
         };
-        with_large_stack(|| {
+        assert!(with_large_stack(|| {
             assert_eq!(parse_info(&parse_plist(deep.into_bytes()).unwrap()), Info::default());
             assert!(parse_plist(deep_binary(MAX_PLIST as u32 / 10 - 10)).is_ok());
             assert!(parse_plist(repeated(5)).is_ok());
             assert!(parse_plist(repeated(60)).is_err());
-        });
+            true
+        }));
     }
 
     #[test]
@@ -1472,7 +1561,7 @@ mod tests {
         let path = disk.0.join("x");
         let read = |data: &[u8]| {
             fs::write(&path, data).unwrap();
-            entitlements(&File::open(&path).unwrap()).is_some()
+            entitlements(&File::open(&path).unwrap()).flatten().is_some()
         };
         assert!(with_large_stack(|| read(&good)));
         // The load commands are at the start of the file.

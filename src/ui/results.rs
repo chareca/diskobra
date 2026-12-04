@@ -2,7 +2,7 @@
 
 use super::display::{Canvas, FAST, Look, Motion, Ribbon, Snake, caption};
 use super::icons::{self, Icons};
-use super::removal::{self, Answer, SYNCED, State};
+use super::removal::{self, Answer, Copies, SYNCED, State};
 use super::selection::Selection;
 use super::skin::Skin;
 use super::sprites;
@@ -236,14 +236,14 @@ impl Results {
         if found {
             // The user can have selected all the copies before the search.
             self.select(&[], true);
-            // The dialog must show the new selection.
-            if matches!(self.removal, State::Check(_) | State::Confirm { .. }) {
-                self.check_removal(ctx);
-            }
         }
         let others = [self.cleanup.poll(), self.large.poll(), self.apps.poll(), self.leftovers.poll()];
         if found || others.contains(&true) {
             self.rebuild(true);
+            // The dialog must show the new selection and the new risks.
+            if matches!(self.removal, State::Check(_) | State::Confirm { .. }) {
+                self.check_removal(ctx);
+            }
         }
     }
 
@@ -1341,6 +1341,15 @@ impl Results {
             });
             return;
         }
+        if matches!((&self.removal, &self.duplicates), (State::Check(_), Lazy::Loading(_))) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(t("Diskobra waits for the search for duplicates."));
+                if theme::button(ui, t("Cancel")).clicked() {
+                    self.removal = State::Idle;
+                }
+            });
+            return;
+        }
         if self.removal.is_removing() {
             ui.label(t("Updating the list…"));
             return;
@@ -1377,17 +1386,25 @@ impl Results {
             self.removal = State::Idle;
             return;
         }
-        let mut copies = HashMap::new();
-        for set in self.duplicates.ready().into_iter().flatten().filter(|s| s.iter().any(|n| nodes.contains(n))) {
-            let stays = |n: &&NodeId| !self.tree.is_removed(**n) && !self.selection.covers(&self.tree, **n);
-            let stay = Arc::new(set.iter().filter(stays).map(|&n| self.tree.item(n)).collect::<Vec<_>>());
-            copies.extend(set.iter().filter(|n| nodes.contains(n)).map(|&n| (n, stay.clone())));
+        let around = |node| std::iter::successors(Some(node), |&n| self.tree.parent(n)).find(|n| nodes.contains(n));
+        // For each selected item: the copies that stay, for each duplicate file in it.
+        let mut copies: HashMap<NodeId, Vec<Copies>> = HashMap::new();
+        for set in self.duplicates.ready().into_iter().flatten() {
+            let left = set.iter().copied().filter(|&n| !self.tree.is_removed(n));
+            let (gone, stay): (Vec<_>, Vec<_>) = left.partition(|&n| self.selection.covers(&self.tree, n));
+            let items: BTreeSet<_> = gone.iter().filter_map(|&n| around(n)).collect();
+            let stay: Copies = stay.into_iter().map(|n| self.tree.item(n)).collect::<Vec<_>>().into();
+            for item in items {
+                // If the folders around all the copies are selected, the dialog has a warning.
+                if !stay.is_empty() || gone.contains(&item) {
+                    copies.entry(item).or_default().push(stay.clone());
+                }
+            }
         }
         // The selected item can be a folder around a doubtful item.
         let mut risks: HashMap<NodeId, BTreeSet<&str>> = HashMap::new();
         for (node, reason) in self.risks().filter(|&(n, _)| !self.tree.is_removed(n)) {
-            let around = std::iter::successors(Some(node), |&n| self.tree.parent(n)).find(|n| nodes.contains(n));
-            if let Some(item) = around {
+            if let Some(item) = around(node) {
                 risks.entry(item).or_default().insert(reason);
             }
         }
@@ -1411,6 +1428,8 @@ impl Results {
     fn remove(&mut self, ctx: &Context, motion: Motion) -> Option<Action> {
         let mut action = None;
         self.removal = match std::mem::take(&mut self.removal) {
+            // Without its result, the user can remove all the copies of a file. `poll` then starts the check again.
+            check @ State::Check(_) if matches!(self.duplicates, Lazy::Loading(_)) => check,
             State::Check(task) => match task.poll() {
                 None => State::Check(task),
                 Some(None) => State::Idle,

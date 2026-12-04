@@ -156,7 +156,10 @@ impl<'a> Scan<'a> {
                 Err(e) if job.parent.is_none() => state.root_error = Some(e),
                 // Another process removed or replaced the directory during the scan.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) => {}
-                Err(_) => _ = self.progress.denied.fetch_add(1, Relaxed),
+                Err(_) => {
+                    state.tree.set_unread(job.node);
+                    self.progress.denied.fetch_add(1, Relaxed);
+                }
                 Ok(()) => {}
             }
         }
@@ -176,7 +179,10 @@ impl<'a> Scan<'a> {
                 match parse(record).map(|(name, meta)| (name, meta.map_or_else(|| stat(&dir, name), Ok))) {
                     Some((name, Ok(meta))) => found.push((name, meta)),
                     Some((_, Err(e))) if e.kind() == io::ErrorKind::NotFound => {}
-                    _ => _ = self.progress.denied.fetch_add(1, Relaxed),
+                    _ => {
+                        self.state.lock().unwrap().tree.set_unread(job.node);
+                        self.progress.denied.fetch_add(1, Relaxed);
+                    }
                 }
             }
             self.add(job, &dir, &found);

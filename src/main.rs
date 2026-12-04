@@ -5,7 +5,7 @@ use engine::i18n::t;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSMenuItem, NSWorkspace};
+use objc2_app_kit::{NSApplication, NSMenuItem};
 use objc2_foundation::{NSString, ns_string};
 use std::path::PathBuf;
 
@@ -28,7 +28,6 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let mut app = ui::App::new(cc, ui::Engine::default(), path);
-            app.still = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
             app.zoom = Some(1.0);
             add_settings_menu(&cc.egui_ctx);
             Ok(Box::new(app))

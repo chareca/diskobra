@@ -205,11 +205,11 @@ impl Start {
         let mut action = None;
         let go = field(ui, t("Folder"), t("Drop it here, or enter a path"), &mut self.folder, t("Scan folder"), true);
         if go {
-            let path = match (self.folder.trim().strip_prefix("~"), &engine.home) {
+            let path = match (self.folder.strip_prefix("~"), &engine.home) {
                 (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
                     home.join(rest.trim_start_matches('/'))
                 }
-                _ => PathBuf::from(self.folder.trim()),
+                _ => PathBuf::from(&self.folder),
             };
             if path.is_absolute() {
                 self.folder_error = None;
@@ -279,6 +279,8 @@ impl Start {
 
     fn poll_connection(&mut self) {
         let Some((host, result)) = finished(&mut self.connecting) else { return };
+        // This result is newer.
+        self.refreshing.take_if(|(old, _)| *old == host);
         match result {
             Some(Ok(volumes)) if !volumes.is_empty() => {
                 if !self.hosts.iter().any(|h| h == host.as_str()) {

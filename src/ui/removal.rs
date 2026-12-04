@@ -18,8 +18,8 @@ pub struct Item {
     found: engine::Item,
     pub bytes: u64,
     kind: Removal,
-    /// For a duplicate file: the copies that stay.
-    copies: Option<Copies>,
+    /// For each duplicate file in this item: the copies that stay.
+    copies: Vec<Copies>,
     /// Why the user can need this item, or an item in it.
     risks: Vec<String>,
     status: AtomicU8,
@@ -29,7 +29,7 @@ const WAITING: u8 = 0;
 const REMOVED: u8 = 1;
 const FAILED: u8 = 2;
 
-pub type Copies = Arc<Vec<engine::Item>>;
+pub type Copies = Arc<[engine::Item]>;
 
 #[derive(Default)]
 pub enum State {
@@ -91,8 +91,15 @@ pub fn unit_text(items: &[Item]) -> &'static str {
 
 /// How many items the app removed, and how many errors there are.
 pub fn status_text(items: &[Item]) -> String {
-    let removed = items.iter().filter(|i| i.is_removed()).count();
-    let errors = items.iter().filter(|i| !i.is_removed() && !i.is_waiting()).count();
+    // The worker can change a status at any time, so this function reads each one only one time.
+    let (mut removed, mut errors) = (0, 0);
+    for item in items {
+        match item.status.load(Relaxed) {
+            REMOVED => removed += 1,
+            FAILED => errors += 1,
+            _ => {}
+        }
+    }
     let text = match errors {
         0 => t("Removing: {done} of {all}"),
         1 => t("Removing: {done} of {all}. 1 error."),
@@ -112,12 +119,14 @@ impl State {
         source: &Source,
         tree: &Tree,
         nodes: &[NodeId],
-        copies: &HashMap<NodeId, Copies>,
+        copies: &HashMap<NodeId, Vec<Copies>>,
         risks: &HashMap<NodeId, BTreeSet<&str>>,
     ) -> Self {
         let risks = |n| risks.get(&n).into_iter().flatten().map(text::safe).collect::<Vec<_>>();
-        let items: Vec<_> =
-            nodes.iter().map(|&n| (n, tree.item(n), tree.size(n), copies.get(&n).cloned(), risks(n))).collect();
+        let items: Vec<_> = nodes
+            .iter()
+            .map(|&n| (n, tree.item(n), tree.size(n), copies.get(&n).cloned().unwrap_or_default(), risks(n)))
+            .collect();
         let (removal, source) = (engine.removal, source.clone());
         Self::Check(Task::start(ctx, move |_| {
             items
@@ -148,13 +157,13 @@ impl State {
                     break;
                 }
                 // The search for duplicates can be old.
-                let safe = item.copies.as_ref().is_none_or(|c| c.iter().any(|copy| is_unchanged(&source, copy)));
+                let safe = item.copies.iter().all(|c| c.iter().any(|copy| is_unchanged(&source, copy)));
                 let result = if safe {
                     remove(&source, &item.found, item.kind)
                 } else {
-                    let reason = "Diskobra did not find an unchanged copy of this file. Thus it kept this copy.";
+                    let reason = "Diskobra did not find an unchanged copy of a duplicate file. Thus it kept this item.";
                     engine::log::event("remove_duplicate", &item.found.path.to_string_lossy(), "refused", reason);
-                    Err(io::Error::other(reason))
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
                 };
                 item.status.store(if result.is_ok() { REMOVED } else { FAILED }, Relaxed);
                 results.push(result);
@@ -164,10 +173,10 @@ impl State {
         Self::Work { task, items }
     }
 
-    /// The results after a panic: nobody knows which items are complete.
+    /// The results after a panic. The app knows only which items are gone.
     pub fn unknown(items: &[Item]) -> Vec<io::Result<()>> {
-        let error = || Err(io::Error::other("The removal stopped because of an internal error. Scan again."));
-        items.iter().map(|_| error()).collect()
+        let error = || io::Error::other("The removal stopped because of an internal error. Scan again.");
+        items.iter().map(|item| if item.is_removed() { Ok(()) } else { Err(error()) }).collect()
     }
 
     /// The tree does not agree with the disk.
@@ -197,7 +206,15 @@ impl State {
                     bytes += item.bytes;
                     trashed += if item.kind == Removal::Trash { item.bytes } else { 0 };
                 }
-                Err(error) => errors.push((item.found.path.clone(), failure(&error))),
+                Err(error) => {
+                    let mut text = failure(&error);
+                    // The engine refuses an item before it removes something. A different error can come later.
+                    let refused = error.kind() == io::ErrorKind::PermissionDenied && error.get_ref().is_some();
+                    if item.kind == Removal::Permanent && item.found.is_dir && !refused {
+                        text = format!("{text}\n{}", t("A part of this item is possibly removed."));
+                    }
+                    errors.push((item.found.path.clone(), text));
+                }
             }
         }
         Self::Report { removed, bytes, trashed, stopped, errors }

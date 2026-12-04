@@ -100,7 +100,7 @@ examine() {
     [ $now = "$kind" ] || say changed
     # A Btrfs subvolume is not in the list of volumes. `find` also writes the directory where a different device starts.
     # It comes before the list, because it can mount an NFS directory that the server has on a different disk.
-    list=$({ find "./$name" -xdev -type d -exec stat $option %d {} +; [ $? -le 1 ] && echo end; } | sort -u)
+    list=$({ find "./$name" -xdev -type d -exec stat $option %d {} + && echo end; } | sort -u)
     case $kind,$list in (file,end|dir,"$1${nl}end") ;; (*[0-9]*end) say volume ;; (*) say unknown ;; esac
     case $(uname -s) in
         (Linux)
@@ -388,13 +388,19 @@ pub fn volumes(host: &Host) -> io::Result<Vec<Volume>> {
 }
 
 fn volumes_with(command: Command) -> io::Result<Vec<Volume>> {
-    let mut list = Vec::new();
-    run(command, b"df -kP", &Progress::default(), Duration::from_secs(30), |line| {
+    let (mut list, mut failed) = (Vec::new(), false);
+    let stderr = run(command, b"df -kP || echo failed", &Progress::default(), Duration::from_secs(30), |line| {
+        failed |= line == b"failed";
         if list.len() < 256 {
-            list.extend(parse_volume(&String::from_utf8_lossy(line)));
+            // A different text is the path of a different directory.
+            list.extend(str::from_utf8(line).ok().and_then(parse_volume));
         }
         Ok(())
     })?;
+    // `df` also fails if it cannot read one of the disks.
+    if failed && list.is_empty() {
+        return Err(io::Error::other(format!("The host could not list its disks. {stderr}")));
+    }
     Ok(list)
 }
 
@@ -694,6 +700,23 @@ mod tests {
     }
 
     #[test]
+    fn gives_the_error_of_df_and_ignores_names_that_are_not_text() {
+        let t = Temp::new("df");
+        let volumes = |text: &str| {
+            let df = t.file("bin/df", &format!("#!/bin/sh\n{text}\n"));
+            fs::set_permissions(&df, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut command = t.shell();
+            command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
+            volumes_with(command).map(|list| list.into_iter().map(|v| v.path).collect::<Vec<_>>())
+        };
+        let row = "echo '/dev/a 100 40 60 40% /a'";
+        assert!(volumes("echo broken >&2; exit 1").unwrap_err().to_string().contains("broken"));
+        // `df` also fails if it cannot read one of the disks.
+        assert_eq!(volumes(&format!("{row}; exit 1")).unwrap(), [Path::new("/a")]);
+        assert_eq!(volumes(&format!("printf '/dev/b 100 40 60 40%% /b\\377\\n'; {row}")).unwrap(), [Path::new("/a")]);
+    }
+
+    #[test]
     fn does_not_trust_the_lines_of_the_host() {
         let progress = Progress::default();
         let mut b = Builder::new(Path::new("/r"));
@@ -871,19 +894,27 @@ mod tests {
         let remove = || remove_and_record(t.shell(), &host, &t.0, &file, Removal::Permanent);
         remove().unwrap();
         remove().unwrap_err();
-        // A partial removal is an error, not a refusal.
+        // The script cannot examine a closed directory. It refuses before it removes the other content.
         t.file("part/closed/x", "x");
         t.file("part/open", "x");
         fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o000)).unwrap();
         let part = item(&t.0.join("part"));
-        remove_and_record(t.shell(), &host, &t.0, &part, Removal::Permanent).unwrap_err();
-        assert!(part.path.exists() && !t.0.join("part/open").exists());
+        let refused = remove_and_record(t.shell(), &host, &t.0, &part, Removal::Permanent).unwrap_err();
         fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(refused.to_string().contains("could not examine") && t.0.join("part/open").exists());
+        // A partial removal is an error, not a refusal. This false `rm` removes only one file.
+        let rm = t.file("bin/rm", "#!/bin/sh\n[ ! -e part/open ] || /bin/rm part/open\n");
+        fs::set_permissions(&rm, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = t.shell();
+        command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
+        remove_and_record(command, &host, &t.0, &part, Removal::Permanent).unwrap_err();
+        assert!(part.path.exists() && !t.0.join("part/open").exists());
         let log = fs::read_to_string(logs.join("diskobra.jsonl")).unwrap();
         let target = format!("test.invalid:{}", t.0.display());
         let rows: Vec<_> = log.lines().filter(|l| l.contains(&target)).collect();
-        assert_eq!(rows.len(), 6);
-        for (row, result) in rows.iter().zip(["started", "ok", "started", "error", "started", "error"]) {
+        let results = ["started", "ok", "started", "error", "started", "refused", "started", "error"];
+        assert_eq!(rows.len(), results.len());
+        for (row, result) in rows.iter().zip(results) {
             assert!(row.contains("ssh_remove") && row.contains(&format!("\"result\":\"{result}\"")), "{row}");
         }
     }

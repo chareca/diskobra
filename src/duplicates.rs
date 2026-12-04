@@ -89,11 +89,15 @@ fn hash(tree: &Tree, files: Vec<Candidate>, progress: &Progress, hasher: Hasher)
     let run = |file: &Candidate| {
         let mut handle = open(&tree.path(file.node))?;
         // The file can change between the two steps, and during the read.
-        if !is_unchanged(tree, file, &handle.metadata()?) {
+        let before = handle.metadata()?;
+        if !is_unchanged(tree, file, &before) {
             return Ok(None);
         }
         let hash = hasher(&mut handle, progress)?;
-        Ok::<_, io::Error>(is_unchanged(tree, file, &handle.metadata()?).then_some(*hash.as_bytes()))
+        let after = handle.metadata()?;
+        let times = |m: &Metadata| (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+        let same = is_unchanged(tree, file, &after) && times(&before) == times(&after);
+        Ok::<_, io::Error>(same.then_some(*hash.as_bytes()))
     };
     let hash_one = |file: Candidate| {
         if progress.cancel.load(Relaxed) {
@@ -152,6 +156,7 @@ fn hash_all(file: &mut File, progress: &Progress) -> io::Result<blake3::Hash> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     struct Dir(PathBuf);
@@ -228,6 +233,23 @@ mod tests {
         let file = File::options().write(true).open(dir.0.join("big2")).unwrap();
         file.set_modified(std::time::UNIX_EPOCH).unwrap();
         assert!(find(&tree, &Progress::default()).is_empty());
+    }
+
+    #[test]
+    fn finds_a_change_in_the_same_second() {
+        let dir = Dir::new("change");
+        dir.write("a", 2 << 20, None);
+        let tree = dir.scan();
+        let progress = Progress::default();
+        let node = tree.find(&dir.0.join("a")).unwrap();
+        let run = |hasher| hash(&tree, vec![examine(&tree, node, &progress).unwrap()], &progress, hasher).len();
+        assert_eq!(run(hash_ends), 1);
+        // This changes only `ctime`.
+        let change = |file: &mut File, progress: &Progress| {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            hash_ends(file, progress)
+        };
+        assert_eq!(run(change), 0);
     }
 
     #[test]
