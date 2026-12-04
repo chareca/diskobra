@@ -12,15 +12,15 @@ Find out what uses your disk, and free the space safely. A fast, native disk ana
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 [![macOS 11+](https://img.shields.io/badge/macOS-11%2B-lightgrey?logo=apple)](https://github.com/chareca/ronus-disk/releases)
 
-<img src="docs/images/ronusdisk.gif" alt="RonusDisk scans a disk and shows a map of the folders as a spiral of glowing pixels" width="720">
+<img src="docs/images/ronusdisk.gif" alt="A snake of glowing pixels swims while RonusDisk scans a disk. Then it coils into a spiral that shows the folders, each with its own color" width="720">
 
 </div>
 
 ## What it does
 
-- **Disk map:** shows the content of a folder as a spiral of glowing pixels. The largest items are white-hot in the center. Click one to open it.
-- **Clean up:** lists data that is usually safe to remove, for example Xcode and Cargo build data, app caches and old system logs. The apps or tools make these files again when they need them.
-- **Doubtful items:** items that RonusDisk cannot judge (installers, the Trash, some cache folders) are in a separate group. They are never preselected. You open and examine each one.
+- **Disk map:** shows the content of a folder as a spiral of glowing pixels. The largest items are in the center, and each one has its own color. Click one to open it.
+- **Clean up:** lists data that is usually safe to remove, for example Xcode and Cargo build data and app caches. The apps or tools make these files again when they need them.
+- **Doubtful items:** items that RonusDisk cannot judge (installers, old logs, the Trash, some cache folders) are in a separate group. They are never preselected. You open and examine each one.
 - **Large files:** the largest files, with a filter for the age of the file.
 - **Duplicates:** finds files with the same content (BLAKE3 hash). The list never lets you select the last copy. Copies that Finder made can share their space, so removing them can free less than their size.
 - **Apps:** the installed apps with their data. **Leftovers** shows files of apps that you removed. All leftovers are doubtful.
@@ -41,6 +41,8 @@ The data in the images is invented.
 
 macOS can ask for these permissions again after an update.
 
+To make sure that GitHub built your download from this repository, run `gh attestation verify RonusDisk-<version>.dmg -R chareca/ronus-disk`.
+
 Requires macOS 11 or later.
 
 ## SSH hosts
@@ -56,7 +58,7 @@ RonusDisk uses the `ssh` program of macOS and your `~/.ssh/config`, so aliases a
 
 ## Build from source
 
-You need a Rust toolchain (see `rust-toolchain.toml`) on macOS.
+You need a Rust toolchain (see `rust-toolchain.toml`) on macOS. `scripts/bundle.sh` also needs `jq`.
 
 ```sh
 cargo run --release -- [PATH]   # PATH is optional: the app scans it at once
