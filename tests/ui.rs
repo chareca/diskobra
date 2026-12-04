@@ -640,9 +640,37 @@ fn a_failed_permanent_removal_of_a_folder_is_possibly_not_complete() {
         }
         let button = if kind == Removal::Trash { "Move to Trash" } else { "Delete permanently" };
         h.get_by_label(button).click();
-        wait(&mut h, "Nothing was removed");
+        wait(&mut h, if expected { "No removal is confirmed" } else { "Nothing was removed" });
         assert_eq!(find(&h, PART).is_some(), expected, "{kind:?} {error:?}");
         assert!(find(&h, "Scan again").is_some());
+    }
+}
+
+/// The connection to a host can stop after the removal.
+#[test]
+fn a_lost_answer_for_a_file_is_not_a_failed_removal() {
+    for (error, title) in [
+        (std::io::ErrorKind::Other, "No removal is confirmed"),
+        (std::io::ErrorKind::PermissionDenied, "Nothing was removed"),
+    ] {
+        let mut engine = demo();
+        engine.removal = |_, _| Removal::Permanent;
+        engine.remove = match error {
+            std::io::ErrorKind::Other => |_, _, _| Err(std::io::Error::other("The connection stopped.")),
+            _ => |_, _, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "This item is protected.")),
+        };
+        let mut h = scanned(engine);
+        for folder in ["Users, ", "demo, ", "Movies, "] {
+            open(&h, folder);
+            h.run_steps(3);
+        }
+        click(&mut h, "Select Interview, camera A");
+        click(&mut h, "Remove…");
+        wait(&mut h, "Cancel");
+        click(&mut h, "I understand");
+        h.get_by_label("Delete permanently").click();
+        wait(&mut h, title);
+        assert_eq!(find(&h, "This item is possibly removed.").is_some(), error == std::io::ErrorKind::Other);
     }
 }
 

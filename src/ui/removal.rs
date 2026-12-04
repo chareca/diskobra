@@ -60,6 +60,8 @@ pub enum State {
         bytes: u64,
         trashed: u64,
         stopped: usize,
+        /// An item with an error is possibly removed, or a part of it.
+        uncertain: bool,
         errors: Vec<(PathBuf, String)>,
     },
 }
@@ -207,6 +209,7 @@ impl State {
 
     pub fn report(items: &[Item], results: Vec<io::Result<()>>) -> Self {
         let (mut removed, mut bytes, mut trashed, mut errors) = (0, 0, 0, Vec::new());
+        let mut uncertain = false;
         let stopped = items.len() - results.len();
         for (item, result) in items.iter().zip(results) {
             match result {
@@ -217,16 +220,20 @@ impl State {
                 }
                 Err(error) => {
                     let mut text = failure(&error);
-                    // Each error can come after the engine removed a part.
-                    let started = item.status.load(Relaxed) != KEPT;
-                    if item.kind == Removal::Permanent && item.found.is_dir && started {
-                        text = format!("{text}\n{}", t("A part of this item is possibly removed."));
+                    // Each error can come after the engine removed a part. The connection to a host can also stop after
+                    // the removal. Only the refusal of a file is certain.
+                    let started = item.kind == Removal::Permanent && item.status.load(Relaxed) != KEPT;
+                    let (is_dir, refused) = (item.found.is_dir, error.kind() == io::ErrorKind::PermissionDenied);
+                    if started && (is_dir || !refused) {
+                        uncertain = true;
+                        let part = t("A part of this item is possibly removed.");
+                        text = format!("{text}\n{}", if is_dir { part } else { t("This item is possibly removed.") });
                     }
                     errors.push((item.found.path.clone(), text));
                 }
             }
         }
-        Self::Report { removed, bytes, trashed, stopped, errors }
+        Self::Report { removed, bytes, trashed, stopped, uncertain, errors }
     }
 }
 
@@ -395,10 +402,11 @@ pub fn confirm(
 }
 
 pub fn report(ctx: &Context, state: &State, local: bool) -> Answer {
-    let State::Report { removed, bytes, trashed, stopped, errors } = state else { return Answer::Nothing };
+    let State::Report { removed, bytes, trashed, stopped, uncertain, errors } = state else { return Answer::Nothing };
     let (answer, close) = dialog(ctx, 70, |ui| {
         let p = theme::palette(ui);
         let title = match removed {
+            0 if *uncertain => t("No removal is confirmed").into(),
             0 => t("Nothing was removed").into(),
             1 => t("Removed 1 item, {size}").replace("{size}", &text::size(*bytes)),
             n => t("Removed {n} items, {size}")

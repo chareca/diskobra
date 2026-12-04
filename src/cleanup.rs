@@ -284,8 +284,8 @@ pub fn find(tree: &Tree, home: Option<&Path>) -> Vec<Group> {
         let nodes = match tree.name(id).to_str() {
             Some("node_modules") if has(parent, &["package.json"]) => &mut packages,
             Some(".venv" | "venv" | "env") if has(id, &["pyvenv.cfg"]) => &mut packages,
-            Some("target") if has(id, &["CACHEDIR.TAG"]) => &mut cargo,
-            Some("target") if has(parent, &["Cargo.toml"]) => &mut doubtful,
+            Some("target") if has(parent, &["Cargo.toml"]) && has(id, &["CACHEDIR.TAG"]) => &mut cargo,
+            Some("target") if has(parent, &["Cargo.toml"]) || has(id, &["CACHEDIR.TAG"]) => &mut doubtful,
             _ => return,
         };
         nodes.push(id);
@@ -531,7 +531,10 @@ mod tests {
             ("X.app/Contents/node_modules/x", 9),
             (".hidden/package.json", 0),
             (".hidden/node_modules/x", 9),
+            ("rust/Cargo.toml", 0),
             ("rust/target/CACHEDIR.TAG", 0),
+            ("tag/target/CACHEDIR.TAG", 0),
+            ("tag/target/design.blend", 6),
             ("rust/target/x", 9),
             ("old/Cargo.toml", 0),
             ("old/target/x", 7),
@@ -548,7 +551,7 @@ mod tests {
         assert_eq!(groups.len(), 3);
         assert_eq!(get("Project packages"), (false, disk(&["a/node_modules", "no-lock/node_modules", "py/.venv"])));
         assert_eq!(get("Rust build data"), (true, disk(&["rust/target"])));
-        assert_eq!(get("Other build data"), (false, disk(&["old/target"])));
+        assert_eq!(get("Other build data"), (false, disk(&["old/target", "tag/target"])));
 
         // On an SSH host, all of them are doubtful.
         let groups = find(&tree, None);

@@ -443,7 +443,7 @@ fn scan_with(command: Command, root: &Path, progress: &Progress) -> io::Result<T
     let mut builder = Builder::new(root);
     let script = [b"root=", quote(root.as_os_str().as_bytes()).as_slice(), SCAN.as_bytes()].concat();
     let stderr = run(command, &script, progress, Duration::MAX, |line| builder.add(line, progress))?;
-    if !builder.has_root {
+    if builder.device.is_none() {
         return Err(io::Error::other(format!("The host could not list the files. {stderr}")));
     }
     builder.tree.finish();
@@ -455,7 +455,8 @@ struct Builder {
     tree: Tree,
     /// The current directory and its parents. `find` writes the content of a directory immediately after it.
     parents: Vec<(Vec<u8>, NodeId)>,
-    has_root: bool,
+    /// The device of the root, which is the first line.
+    device: Option<u64>,
     bytes: u64,
     memory: usize,
 }
@@ -463,7 +464,7 @@ struct Builder {
 impl Builder {
     fn new(root: &Path) -> Self {
         let parents = vec![(b".".to_vec(), Tree::ROOT)];
-        Self { tree: Tree::new(root), parents, has_root: false, bytes: 0, memory: 0 }
+        Self { tree: Tree::new(root), parents, device: None, bytes: 0, memory: 0 }
     }
 
     fn add(&mut self, line: &[u8], progress: &Progress) -> io::Result<()> {
@@ -480,7 +481,7 @@ impl Builder {
     fn push(&mut self, line: &[u8], progress: &Progress) -> io::Result<Option<()>> {
         let Some((entry, path)) = parse_entry(line) else { return Ok(None) };
         if path == b"." {
-            self.has_root = true;
+            self.device = Some(entry.device);
             return Ok(Some(()));
         }
         let Some(slash) = path.iter().rposition(|&b| b == b'/') else { return Ok(None) };
@@ -492,7 +493,8 @@ impl Builder {
         self.parents.truncate(level + 1);
 
         let is_dir = entry.mode & 0xf000 == 0x4000;
-        let is_link = !is_dir && entry.links > 1;
+        // A file can be a bind mount from a different device, with the inode of an other file.
+        let is_link = !is_dir && entry.links > 1 && self.device == Some(entry.device);
         self.memory += 80 + name.len() + if is_link { 40 } else { 0 };
         if self.memory > MAX_MEMORY {
             return Err(invalid("This directory has too many files. Select a smaller directory."));
@@ -523,6 +525,7 @@ struct RemoteEntry {
     mode: u32,
     size: u64,
     modified: i64,
+    device: u64,
     inode: u64,
     links: u64,
 }
@@ -533,11 +536,10 @@ fn parse_entry(line: &[u8]) -> Option<(RemoteEntry, &[u8])> {
     let mode = u32::from_str_radix(text()?, 16).ok()?;
     let size = text()?.parse::<u64>().ok()?.checked_mul(text()?.parse().ok()?)?;
     let modified = text()?.parse().ok()?;
-    // `find -xdev` stays on one device, so the inode is sufficient.
-    _ = text()?.parse::<u64>().ok()?;
+    let device = text()?.parse().ok()?;
     let inode = text()?.parse().ok()?;
     let links = text()?.parse().ok()?;
-    Some((RemoteEntry { mode, size, modified, inode, links }, fields.next()?))
+    Some((RemoteEntry { mode, size, modified, device, inode, links }, fields.next()?))
 }
 
 pub fn remove(host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
@@ -717,6 +719,20 @@ mod tests {
         // `df` also fails if it cannot read one of the disks.
         assert_eq!(volumes(&format!("{row}; exit 1")).unwrap(), [Path::new("/a")]);
         assert_eq!(volumes(&format!("printf '/dev/b 100 40 60 40%% /b\\377\\n'; {row}")).unwrap(), [Path::new("/a")]);
+    }
+
+    #[test]
+    fn counts_a_file_with_more_names_one_time_on_each_device() {
+        let progress = Progress::default();
+        let mut b = Builder::new(Path::new("/r"));
+        // The last file has the inode of the others, but it is on a different device.
+        for line in
+            ["41ed 8 512 5 1 1 2 .", "81a4 8 512 5 1 3 2 ./x", "81a4 8 512 5 1 3 2 ./y", "81a4 8 512 5 2 3 2 ./z"]
+        {
+            b.add(line.as_bytes(), &progress).unwrap();
+        }
+        b.tree.finish();
+        assert_eq!(b.tree.size(Tree::ROOT), 2 * 8 * 512);
     }
 
     #[test]
