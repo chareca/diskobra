@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: chill
+  auto_review:
+    enabled: true
+    base_branches: [main]
+  path_instructions:
+    - path: "src/{remove,remote}.rs"
+      instructions: >-
+        This code deletes the data of users. Examine symbolic links, "..", mount points, empty paths, root and home
+        directories, and changes between the check and the removal. Local files go to the Trash. A removal is
+        permanent only for SSH hosts, network volumes and items in the Trash, after an explicit confirmation. If a check fails, the code must not remove anything.
+    - path: "src/remote.rs"
+      instructions: >-
+        The output of the SSH host is untrusted: limit its size and validate it. Do not put paths or host names into a
+        shell string without safe quotes. A host name must not start with "-". Do not read or keep passwords.
+    - path: "src/**/*.rs"
+      instructions: >-
+        Start processes with separate arguments, not with a shell. Each unsafe block needs a SAFETY comment that is
+        true. Only groups that are safe to remove can be `certain`. Doubtful files stay in separate groups that the
+        user selects manually.
+    - path: ".github/workflows/**"
+      instructions: >-
+        Pin each action to a full commit SHA and each download to a SHA-256. Give each job the minimum permissions.
+        Do not put event data directly into run scripts.

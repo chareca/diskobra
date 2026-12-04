@@ -1,0 +1,8 @@
+#!/bin/sh
+# Enable the hooks: git config core.hooksPath .githooks
+set -e
+PATH="$PATH:/opt/homebrew/opt/rustup/bin"
+cargo fmt --check
+if command -v gitleaks >/dev/null; then
+  gitleaks git --pre-commit --staged --redact --no-banner
+fi

@@ -1,0 +1,5 @@
+#!/bin/sh
+# Conventional Commits, for example: fix(scan): count hard links one time
+head -n 1 "$1" | grep -qE '^((feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: .+|Merge .+|(fixup|squash)! .+)' && exit 0
+echo "The first line must be 'type(module): summary'." >&2
+exit 1

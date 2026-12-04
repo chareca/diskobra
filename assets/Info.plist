@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- scripts/bundle.sh adds the version. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>RonusDisk</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.chareca.ronus-disk</string>
+	<key>CFBundleExecutable</key>
+	<string>ronus-disk</string>
+	<key>CFBundleIconFile</key>
+	<string>RonusDisk</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>GPL-3.0-only</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>RonusDisk measures the files on your Desktop to show what uses your disk.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>RonusDisk measures the files in Documents to show what uses your disk.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>RonusDisk measures the files in Downloads to show what uses your disk.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>RonusDisk measures the files on this external disk to show what uses its space.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>RonusDisk measures the files on this network disk to show what uses its space.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>RonusDisk connects to the computers that you select (SSH) to measure their disks.</string>
+</dict>
+</plist>

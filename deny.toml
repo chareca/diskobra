@@ -1,0 +1,9 @@
+# CI runs `cargo deny check licenses`. Add only licenses that are compatible with GPL-3.0 (LICENSE).
+[graph]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+
+[licenses]
+allow = ["Apache-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+# Fonts: the app includes them as separate data.
+exceptions = [{ crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] }]
+private = { ignore = true }

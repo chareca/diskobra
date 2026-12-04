@@ -1,0 +1,63 @@
+# Daily supply-chain check.
+name: Security check
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time, so that two runs do not open two issues. GitHub keeps one waiting run and cancels an older waiting run.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # OSV-Scanner reads Cargo.lock. It also finds known malicious packages.
+      # To update it, change the version and the SHA-256 together (osv-scanner_SHA256SUMS of the release).
+      # Use a release that is 7 days old or more, as the Dependabot cooldown does.
+      - name: OSV-Scanner
+        env:
+          OSV_VERSION: v2.7.0
+          OSV_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/osv-scanner" "https://github.com/google/osv-scanner/releases/download/$OSV_VERSION/osv-scanner_linux_amd64"
+          echo "$OSV_SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+          "$RUNNER_TEMP/osv-scanner" scan source --lockfile Cargo.lock
+
+  # Open an issue when the scan fails, so that a person gets a notice.
+  # Only this job can write issues. It does not get the code.
+  # If an open issue exists, the job adds a comment to it. Then each failure does not make a new issue.
+  report:
+    needs: scan
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TITLE: The daily security check failed
+        run: |
+          # Filter the exact title. The search index can be some seconds late.
+          number="$(gh issue list --state open --author 'github-actions[bot]' --limit 200 --json number,title --jq 'map(select(.title == env.TITLE))[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "The check failed again. Examine the log: $RUN_URL"
+          else
+            gh issue create --title "$TITLE" --body "The daily security check failed. Examine the log: $RUN_URL"
+          fi
