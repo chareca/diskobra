@@ -70,158 +70,67 @@ fi
 
 /// Removes `$name` in the directory `$parent` of `$root`. `$root` can be a link, but nothing below it.
 ///
-/// The removal starts only after the answer `safe`. Each check needs a positive result: if a command fails or writes
-/// nothing, there is no `safe`. `delete` cannot leave the file system of the item.
-/// The checks compare directories with `-ef` (device and inode), because a path can have more than one text.
+/// It does not work as `root`: the permissions of a normal user protect the system and the other users of the host.
+/// The removal starts only after the answer `safe`. If a check fails or writes nothing, there is no `safe`.
 const REMOVE: &str = r#"
 say() { echo "$1"; exit 1; }
-go() { cd -P -- "$1" && [ . -ef "$PWD" ]; }
-is_item() {
-    if [ -L "$path" ]; then
-        [ "${1##*/}" = "$name" ] && [ "${1%/*}/" -ef "$real" ]
-    else
-        [ "$1" -ef "$path" ]
-    fi
-}
-is_inside() {
-    at=$real
-    while [ -n "$at" ]; do
-        [ "$at" -ef "$1" ] && return 0
-        at=${at%/*}
-    done
-    return 1
-}
-# Refuses the item if it is the directory `$1` or contains it.
-keep() {
+# Succeeds if `$2` is `$1` or a directory above it. `-ef` compares the device and the inode, not the text.
+above() {
     at=$1
-    while [ -n "$at" ]; do
-        if is_item "$at"; then say protected; fi
-        at=${at%/*}
-    done
-    # The same for the real path.
-    if [ "$2" != real ] && cd -P -- "$1"; then
-        [ . -ef "$PWD" ] || say unknown
-        keep "$PWD" real
-    fi
+    while [ -n "$at" ] && [ ! "$at" -ef "$2" ]; do at=${at%/*}; done
+    [ -n "$at" ]
 }
-# Refuses also the content of `$1`.
-tree() {
-    [ -e "$1" ] || [ -L "$1" ] || return 0
-    keep "$1"
-    if is_inside "$1"; then say protected; fi
-}
-home() {
-    keep "$1"
-    for keys in .ssh .gnupg Library/Keychains; do tree "$1/$keys"; done
-}
-places() (
-    [ / -ef /. ] && [ ! / -ef /dev/null ] || say unknown
-    homes=$(cut -d: -f6 /etc/passwd && echo end)
-    case $homes in (*"$nl"end) ;; (*) say unknown ;; esac
-    IFS=$nl
-    set -f
-    for line in $homes "$HOME"; do
-        case ${line%/} in (/*) home "${line%/}" ;; esac
+examine() {
+    [ / -ef /. ] || say unknown
+    home=$(cd -P -- "$HOME" && echo "$PWD")
+    case ${home:=$HOME} in (/*) ;; (*) say unknown ;; esac
+    for keys in "$home/.ssh" "$home/.gnupg" "$home/Library/Keychains"; do
+        if above "$keys" "$path" || above "$real" "$keys"; then say protected; fi
+        # `-ef` follows a link, and its target can be missing.
+        if [ "${keys##*/}" = "$name" ] && [ "${keys%/*}/" -ef "$real" ]; then say protected; fi
     done
-    set +f
-    # The entries of these directories are protected, and the keys in them. Do not list `/home`: on macOS, this can need
-    # minutes.
-    for line in / /System/Volumes/Data /private /home /Users /usr/home /usr/local /var /var/lib /var/services/homes \
-        /mnt /media /run/media /Volumes /share /share/homes /volume[0-9]* /volume[0-9]*/homes; do
-        keep "$line"
-        near=$path
-        while [ -n "$near" ]; do
-            if [ "${near%/*}/" -ef "$line" ]; then home "$near"; fi
-            near=${near%/*}
-        done
-    done
-    for line in /bin /boot /dev /etc /lib /lib32 /lib64 /libexec /proc /sbin /sys /var/db /var/lib/dpkg /Library/Keychains \
-        /System/Volumes/Data/System; do
-        tree "$line"
-    done
-    for line in /usr/local /usr/home /run/media /System/Volumes/Data; do
-        if is_inside "$line"; then exit 0; fi
-    done
-    for line in /usr /run /System; do tree "$line"; done
-)
-# On Linux, a bind mount can have the device of its parent, so only this list shows it. The kernel writes a backslash, a
-# space and a tab as octal numbers.
-mounts() {
-    case $(uname -s) in (Linux) ;; (?*) return 0 ;; (*) say unknown ;; esac
-    list=$nl$(cut -d ' ' -f 2 /proc/self/mounts && echo end)
-    case $list in (*"${nl}end") ;; (*) say unknown ;; esac
-    case $list in (*"$nl/$nl"*) ;; (*) say unknown ;; esac
-    code=$(printf '%s\n' "$path" | sed 's/\\/\\134/g; s/ /\\040/g; s/[[:blank:]]/\\011/g')
-    case $code in (*"$nl"*) say unknown ;; (/*) ;; (*) say unknown ;; esac
-    case $list in (*"$nl$code$nl"*|*"$nl$code/"*) say volume ;; esac
-}
-# The item is as the scan found it, and it is not a volume.
-same() {
     option=-f fields='%d %Xp %i %m'
     if stat -c %f / >/dev/null; then option=-c fields='%d %f %i %Y'; fi
     set -- $(stat $option "$fields" . "./$name")
-    [ $# = 8 ] || say unknown
-    case $6 in
-        (4???) [ "$1" = "$5" ] || say volume; now=dir ;;
-        (????) now=file ;;
+    case $#,$6 in (8,4???) now=dir ;; (8,????) now=file ;; (*) say unknown ;; esac
+    [ $now = "$kind" ] || say changed
+    case $(uname -s) in
+        (Linux)
+            # FAT, exFAT and FUSE can give a new inode to the same item.
+            case $(stat -f -c %t .) in (4d44|2011bab0|65735546) now=time ;; esac
+            [ $kind = file ] || [ "$1" = "$5" ] || say volume
+            # The kernel writes a backslash, a space and a tab as octal numbers.
+            list=$nl$(cut -d ' ' -f 2 /proc/self/mounts && printf '\nend')
+            code=$(printf '%s\n' "$path" | sed 's/\\/\\134/g; s/ /\\040/g; s/[[:blank:]]/\\011/g')
+            case $code in (*"$nl"*) say unknown ;; (/*) ;; (*) say unknown ;; esac
+            case $list in
+                (*"$nl$code$nl"*|*"$nl$code/"*) say volume ;;
+                (*"$nl/$nl"*"${nl}end") ;;
+                (*) say unknown ;;
+            esac ;;
+        (?*)
+            list=$({ find "./$name" -xdev -type d -exec stat $option %d {} +; [ $? -le 1 ] && echo end; } | sort -u)
+            case $kind,$list in (file,end|dir,"$1${nl}end") ;; (*[0-9]*end) say volume ;; (*) say unknown ;; esac ;;
         (*) say unknown ;;
     esac
-    [ $now = "$kind" ] || say changed
-    # FAT, exFAT and FUSE on Linux can give a new inode to the same item.
-    if [ $option = -c ]; then
-        case $(stat -f -c %t .) in (4d44|2011bab0|65735546) now=time ;; esac
-    fi
-    case $now in
-        (dir) [ "$7" = "$inode" ] ;;
-        (file) [ "$7 $8" = "$inode $modified" ] ;;
-        (time) [ "$8" = "$modified" ] ;;
-    esac || say changed
-}
-delete() {
-    if rm -f --one-file-system 2>/dev/null; then
-        rm -rf --one-file-system -- "./$name"
-    elif rm -f -x 2>/dev/null; then
-        rm -rfx -- "./$name"
-    else
-        # BusyBox does not have `-delete` in all builds. `rmdir -p` also removes the parents that are then empty.
-        find "./$name" -xdev ! -type d -exec rm -f {} +
-        find "./$name" -xdev -type d -exec rmdir -p {} + 2>/dev/null
-    fi
-}
-# Go makes directories that their owner cannot write. `chmod` follows links, so the shell goes into each directory first
-# and makes sure that it is there.
-unlock() {
-    find "./$name" -xdev -type d ! -perm -200 -exec sh -c '
-        cd -P . && top=$PWD
-        for dir do
-            (cd -P -- "$dir" && [ "$PWD" = "${top%/}/${dir#./}" ] && [ . -ef "$PWD" ] && chmod u+w .)
-        done
-    ' sh {} + 2>/dev/null
+    case $now,$7,$8 in (dir,"$inode",*|file,"$inode","$modified"|time,*,"$modified") ;; (*) say changed ;; esac
 }
 check() {
+    case $(id -u) in (''|0|*[!0-9]*) echo root; return ;; esac
     nl='
 '
-    go "$root" && top=${PWD#/System/Volumes/Data} && go "./$parent" && real=$PWD || { echo missing; return; }
+    cd -P -- "$root" && top=${PWD#/System/Volumes/Data} && cd -P -- "./$parent" && real=$PWD || { echo missing; return; }
     below=${real#/System/Volumes/Data}
     [ "${below%/}" = "${top%/}${parent:+/$parent}" ] || { echo changed; return; }
     [ -e "./$name" ] || [ -L "./$name" ] || { echo missing; return; }
     path=${real%/}/$name
-    for prepare in : unlock; do
-        $prepare
-        # A dead network disk can stop a check. `head` ends after the first line, and does not wait for the jobs.
-        # `exec` closes the error pipe of SSH in the jobs. If not, the connection stays open until their end.
-        answer=$(
-            (
-                exec 2>/dev/null
-                { places && mounts && same && echo safe || echo unknown; } &
-                { sleep 15; echo late; } &
-            ) | head -n 1
-        )
-        [ "$answer" = safe ] || { echo "${answer:-unknown}"; return; }
-        delete
-        [ -e "./$name" ] || [ -L "./$name" ] || { echo removed; return; }
-    done
-    echo exists
+    # A dead network disk can stop a check. `head` does not wait for the jobs. `exec` closes the error pipe of SSH in them.
+    answer=$( (exec 2>/dev/null; { examine && echo safe; } & { sleep 60; echo late; } &) | head -n 1)
+    [ "$answer" = safe ] || { echo "${answer:-unknown}"; return; }
+    for one in --one-file-system -x ''; do rm -f $one 2>/dev/null && break; done
+    # Go makes directories that their owner cannot write.
+    rm -rf $one -- "./$name" || { find "./$name" -xdev -type d -exec chmod u+w {} +; rm -rf $one -- "./$name"; }
+    if [ -e "./$name" ] || [ -L "./$name" ]; then echo exists; else echo removed; fi
 }
 check
 "#;
@@ -665,8 +574,9 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
         b"protected" => Err(refused(PROTECTED)),
         b"changed" => Err(refused(CHANGED)),
         b"volume" => Err(refused(VOLUME)),
-        b"unknown" => Err(refused("The host does not have the functions to examine this item.")),
-        b"late" => Err(refused("The host could not examine its home directories. A network disk can be the cause.")),
+        b"unknown" => Err(refused("The host could not examine this item.")),
+        b"late" => Err(refused("The host needed too much time to examine this item. A network disk can be the cause.")),
+        b"root" => Err(refused("Diskobra does not remove files as root over SSH. Connect as a normal user.")),
         b"missing" => Err(io::Error::new(io::ErrorKind::NotFound, "The host could not find this item.")),
         _ if stderr.contains("ermission denied") => {
             Err(io::Error::other("The SSH user does not have permission to remove all of this item."))
@@ -881,7 +791,7 @@ mod tests {
             remove_with(command(), &t.0, &item(&t.0.join("data/closed")))
                 .unwrap_err()
                 .to_string()
-                .contains("permission")
+                .contains("could not examine")
         );
         let letters = t.file("data/ñÁ dir/ñÁ", "x");
         remove_with(command(), &t.0, &item(&letters)).unwrap();
@@ -955,11 +865,19 @@ mod tests {
         let remove = || remove_and_record(t.shell(), &host, &t.0, &file, Removal::Permanent);
         remove().unwrap();
         remove().unwrap_err();
+        // A partial removal is an error, not a refusal.
+        t.file("part/closed/x", "x");
+        t.file("part/open", "x");
+        fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o000)).unwrap();
+        let part = item(&t.0.join("part"));
+        remove_and_record(t.shell(), &host, &t.0, &part, Removal::Permanent).unwrap_err();
+        assert!(part.path.exists() && !t.0.join("part/open").exists());
+        fs::set_permissions(t.0.join("part/closed"), fs::Permissions::from_mode(0o700)).unwrap();
         let log = fs::read_to_string(logs.join("diskobra.jsonl")).unwrap();
-        let target = format!("test.invalid:{}", file.path.display());
+        let target = format!("test.invalid:{}", t.0.display());
         let rows: Vec<_> = log.lines().filter(|l| l.contains(&target)).collect();
-        assert_eq!(rows.len(), 4);
-        for (row, result) in rows.iter().zip(["started", "ok", "started", "error"]) {
+        assert_eq!(rows.len(), 6);
+        for (row, result) in rows.iter().zip(["started", "ok", "started", "error", "started", "error"]) {
             assert!(row.contains("ssh_remove") && row.contains(&format!("\"result\":\"{result}\"")), "{row}");
         }
     }
@@ -973,21 +891,14 @@ mod tests {
         fs::set_permissions(&rm, fs::Permissions::from_mode(0o700)).unwrap();
         t.file("home/.ssh/authorized_keys", "x");
         t.file("home/a", "x");
-        std::os::unix::fs::symlink("/usr", t.0.join("link")).unwrap();
         for path in ["home/.gnupg/x", "home/Library/Keychains/x", "home/Library/Caches/x"] {
             t.file(path, "x");
         }
         let remove = |path: &Path| {
             let mut command = t.shell();
             command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
-            // The identity does not matter here: the guard comes first.
-            let found = fs::symlink_metadata(path).map(|_| item(path)).unwrap_or(Item {
-                path: path.into(),
-                inode: 1,
-                modified: 1,
-                is_dir: false,
-            });
-            // `/etc` and other paths are links on macOS. Their parent is the root of the scan.
+            let missing = Item { path: path.into(), inode: 1, modified: 1, is_dir: false };
+            let found = if path.exists() { item(path) } else { missing };
             remove_with(command, path.parent().unwrap_or(path), &found)
         };
         let own = [
@@ -998,13 +909,10 @@ mod tests {
             "home/Library",
             "home/Library/Keychains",
             "home/Library/Keychains/x",
-            "link/bin",
             "",
         ]
         .map(|p| t.0.join(p));
-        let system =
-            ["/", "/etc", "/etc/hosts", "/usr", "/usr/bin", "/bin", "/private", "/private/var", "/var/db", "/Users"];
-        for path in own.iter().map(PathBuf::as_path).chain(system.map(Path::new)) {
+        for path in &own {
             let error = remove(path).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path:?}: {error}");
         }
@@ -1020,10 +928,11 @@ mod tests {
 
     /// A false `stat`: each directory with a name that starts with `mnt` is on a different device.
     const OTHER_DEVICE: &str = r#"#!/bin/sh
-        case "$2 $4" in
-            ("%d %Xp %i %m ./mnt"*) /usr/bin/stat -f "$2" . && /usr/bin/stat -f "99 %Xp %i %m" "$4" ;;
-            (*) exec /usr/bin/stat "$@" ;;
-        esac
+        [ "$1 $2" = "-f %d" ] || exec /usr/bin/stat "$@"
+        shift 2
+        for file do
+            case $file in (*/mnt*) echo 99 ;; (*) /usr/bin/stat -f %d "$file" ;; esac
+        done
     "#;
 
     /// On a Mac, some paths have the prefix of the data volume.
@@ -1048,6 +957,8 @@ mod tests {
             command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
             remove_with(command, data, &item(&data.join(t.0.strip_prefix("/").unwrap()).join(path))).unwrap_err()
         };
+        assert_eq!(remove("dir").to_string(), VOLUME);
+        assert_eq!(remove("dir\ttab").to_string(), VOLUME);
         assert_eq!(remove("dir/mnt").to_string(), VOLUME);
         assert_eq!(remove("dir\ttab/mnt\ttab\\ ").to_string(), VOLUME);
         // The file system can ignore the case. Then the text of the path is different, but the directory is the same.
@@ -1059,49 +970,6 @@ mod tests {
         assert!(!record.exists());
         assert!(remove("free").to_string().contains("did not remove"));
         assert!(record.exists());
-    }
-
-    /// The homes in `/etc/passwd` can go through links. A false `cut` gives the homes, and a false `rm` removes nothing.
-    #[test]
-    fn protects_the_physical_paths_of_homes() {
-        let t = Temp::new("homes");
-        let record = t.0.join("record");
-        let program = |name: &str, text: &str| {
-            let path = t.file(&format!("bin/{name}"), &format!("#!/bin/sh\n{text}\n"));
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        };
-        program("rm", &format!("echo \"$@\" >> '{}'", record.display()));
-        program("cut", &format!("echo relative; echo '{0}/link/bob'; echo '{0}/link/closed/'", t.0.display()));
-        for path in ["data/homes/bob/.ssh/x", "data/homes/bob/a", "data/homes/closed/x", "data/keys/x", "data/free"] {
-            t.file(path, "x");
-        }
-        std::os::unix::fs::symlink(t.0.join("data/homes"), t.0.join("link")).unwrap();
-        std::os::unix::fs::symlink(t.0.join("data/keys"), t.0.join("data/homes/bob/.gnupg")).unwrap();
-        let closed = t.0.join("data/homes/closed");
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
-        let remove = |path: &str| {
-            let mut command = t.shell();
-            command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join("bin").display()));
-            remove_with(command, &t.0, &item(&t.0.join(path))).unwrap_err().to_string()
-        };
-        let bob = ["data/homes/bob", "data/homes/bob/.ssh", "data/homes/bob/.ssh/x", "data/homes/bob/.gnupg"];
-        let others = ["link", "data", "data/homes", "data/homes/closed", "data/keys", "data/keys/x"];
-        for path in bob.iter().chain(&others) {
-            assert_eq!(remove(path), PROTECTED, "{path}");
-        }
-        assert!(!record.exists());
-        for path in ["data/free", "data/homes/bob/a"] {
-            assert!(remove(path).contains("did not remove"), "{path}");
-        }
-
-        // A home on a dead network disk: the script refuses after some time. The false `sleep` ends immediately.
-        fs::remove_file(&record).unwrap();
-        program("cut", "/bin/sleep 60");
-        program("sleep", "");
-        let start = Instant::now();
-        assert!(remove("data/free").contains("home directories"));
-        assert!(start.elapsed() < Duration::from_secs(20) && !record.exists());
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// A check that gives nothing must never permit a removal.
@@ -1122,24 +990,24 @@ mod tests {
             command.env("PATH", format!("{}:/usr/bin:/bin", t.0.join(bin).display()));
             remove_with(command, &t.0, item).unwrap_err().to_string()
         };
-        for name in ["cut", "stat", "uname", "head"] {
+        for name in ["find", "head", "sort", "stat", "uname"] {
             for text in ["exit 1", "exit 0", "kill -9 $$"] {
                 let bin = format!("{name}-{text}").replace([' ', '$'], "");
                 program(&bin, name, text);
                 program(&bin, "rm", &rm);
                 let error = remove(&bin, &dir);
-                assert!(error.contains("does not have the functions"), "{name} {text}: {error}");
+                assert!(error.contains("could not examine"), "{name} {text}: {error}");
             }
         }
         // A Mac has no `/proc/self/mounts`, so the list is empty.
         program("linux", "uname", "echo Linux");
         program("linux", "rm", &rm);
-        assert!(remove("linux", &dir).contains("does not have the functions"));
-        assert!(!record.exists());
-        // Without `find`, the script does not use a different removal.
-        program("find", "find", "exit 1");
-        program("find", "rm", &rm);
-        assert!(remove("find", &dir).contains("did not remove"));
+        assert!(remove("linux", &dir).contains("could not examine"));
+        for (bin, text) in [("root", "echo 0"), ("nobody", "exit 1"), ("text", "echo root")] {
+            program(bin, "id", text);
+            program(bin, "rm", &rm);
+            assert!(remove(bin, &dir).contains("as root over SSH"), "{text}");
+        }
         assert!(!record.exists() && file.path.exists());
     }
 
@@ -1159,13 +1027,6 @@ mod tests {
         }
     }
 
-    /// The functions of the script, without the checks.
-    fn delete_only(command: Command, dir: &str, name: &str) {
-        let functions = REMOVE.trim_end().strip_suffix("\ncheck").unwrap();
-        let script = format!("{functions}\ncd '{dir}' && name='{name}' && delete");
-        run(command, script.as_bytes(), &Progress::default(), Duration::from_secs(60), |_| Ok(())).unwrap();
-    }
-
     #[test]
     #[ignore = "slow: it makes and mounts a disk image"]
     fn does_not_remove_the_content_of_a_volume() {
@@ -1180,11 +1041,11 @@ mod tests {
         hdiutil(&["attach", "-quiet", "-nobrowse", "-mountpoint", mount.to_str().unwrap()], &image);
         let kept = t.file("dir/a/disk\t1/kept/x", "x");
         let refused = remove_with(t.shell(), &t.0, &item(&mount)).map_err(|e| e.to_string());
-        delete_only(t.shell(), t.0.to_str().unwrap(), "dir");
-        let (is_kept, is_removed) = (kept.exists(), !t.0.join("dir/a/x").exists());
+        let around = remove_with(t.shell(), &t.0, &item(&t.0.join("dir"))).map_err(|e| e.to_string());
+        let all_kept = kept.exists() && t.0.join("dir/a/x").exists();
         hdiutil(&["detach", "-quiet", "-force"], &mount);
-        assert_eq!(refused.unwrap_err(), VOLUME);
-        assert!(is_kept && is_removed);
+        assert_eq!((refused.unwrap_err(), around.unwrap_err()), (VOLUME.into(), VOLUME.into()));
+        assert!(all_kept);
     }
 
     struct Server(Child);
@@ -1273,137 +1134,60 @@ mod tests {
             start.args(["--name", &name, "--entrypoint", "sleep", image, "600"]);
             let _container = Container(name.clone());
             assert!(start.output().unwrap().status.success(), "{image}");
-            let shell = || {
+            let shell = |user: &str, path: &str| {
                 let mut command = Command::new("docker");
-                command.args(["exec", "-i", &name, "sh", "-s"]);
+                command.args([
+                    "exec",
+                    "-i",
+                    "-u",
+                    user,
+                    "-e",
+                    "HOME=/home/pi",
+                    "-e",
+                    &format!("PATH={path}/usr/bin:/bin"),
+                ]);
+                command.args([&name, "sh", "-s"]);
                 command
             };
-            let mut lines = Vec::new();
-            let setup = b"mkdir -p /data/a/b '/data/new\nline' /home/pi/.ssh /mnt/usb/x /srv/up; echo x > \"/data/a/b/it's\"
-                ln /data/a/b/it* /data/hard; ln -s /etc /data/etc; echo pi:x:9:9::/srv/up/pi:/bin/sh >> /etc/passwd; find --version; echo ok";
-            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |l| {
-                lines.push(l.to_vec());
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(lines.last().unwrap(), b"ok");
-
-            let tree = scan_with(shell(), Path::new("/data"), &Progress::default()).unwrap();
-            assert_eq!(tree.files(Tree::ROOT), 3, "{image}");
-            assert!(tree.find(Path::new("/data/a/b/it's")).is_some());
-            let root = Path::new("/");
-            // Accounts that are not in /etc/passwd, and a list of volumes that is not complete.
-            let setup = b"mkdir -p /var/lib/x/.ssh /var/x/.gnupg /data/false; ln -s /missing /var/lib/x/.gnupg
-                for name in sed cut stat; do mkdir /data/false/$name; printf '#!/bin/sh\\n' > /data/false/$name/$name; chmod +x /data/false/$name/$name; done
-                mkdir -p /data/deep/a/b/c /data/deep/d; echo x > /data/deep/a/b/c/x; echo x > /data/up\t/x";
-            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
-            let tree = scan_with(shell(), root, &Progress::default()).unwrap();
-            assert!(tree.files(Tree::ROOT) > 1000);
-            let remove = |path: &str| {
-                let missing = Item { path: path.into(), inode: 1, modified: 1, is_dir: false };
-                remove_with(shell(), root, &tree.find(Path::new(path)).map_or(missing, |n| tree.item(n)))
-            };
-            assert!(volumes_with(shell()).unwrap().iter().any(|v| v.path == Path::new("/")));
-            for path in [
-                "/etc",
-                "/usr/bin",
-                "/bin",
-                "/home",
-                "/home/pi",
-                "/root",
-                "/root/.ssh",
-                "/var",
-                "/var/lib",
-                "/var/lib/dpkg",
-                "/mnt/usb",
-                "/data",
-                "/var/x/.gnupg",
-                "/var/lib/x",
-                "/var/lib/x/.ssh",
-                "/var/lib/x/.gnupg",
-                "/data/my disk 7",
-                "/data/tab\tdisk",
-                "/data/up\t",
-                "/data/up\t/back\\slash\\040 \u{c1}\t7",
-                "/srv/up",
-                "/boot",
-                "/proc/1",
-                "/tmp",
-            ] {
-                let error = remove(path).unwrap_err();
-                let refused = ["protected", "contains a volume", "could not find"];
-                assert!(refused.iter().any(|r| error.to_string().contains(r)), "{image} {path}: {error}");
-            }
-            for program in ["sed", "cut", "stat"] {
-                let mut command = Command::new("docker");
-                let path = format!("PATH=/data/false/{program}:/usr/bin:/bin");
-                command.args(["exec", "-i", "-e", &path, &name, "sh", "-s"]);
-                let deep = tree.item(tree.find(Path::new("/data/deep")).unwrap());
-                let error = remove_with(command, root, &deep).unwrap_err().to_string();
-                assert!(error.contains("does not have the functions"), "{image} {program}: {error}");
-            }
-            remove("/data/deep").unwrap();
-            // `delete` alone does not remove the content of a volume in the item.
-            let list =
-                |path: &str| scan_with(shell(), Path::new(path), &Progress::default()).unwrap().files(Tree::ROOT);
+            let (root, user) = (|| shell("0", ""), || shell("1234", ""));
             let disk = "/data/up\t/back\\slash\\040 \u{c1}\t7";
-            let script = format!("mkdir '{disk}/empty'; echo x > '{disk}/kept'");
-            run(shell(), script.as_bytes(), &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
-            delete_only(shell(), "/data", "up\t");
-            assert_eq!((list("/data/up\t"), list(disk)), (0, 1), "{image}");
-            assert!(scan_with(shell(), &Path::new(disk).join("empty"), &Progress::default()).is_ok());
-            assert_eq!(remove("/data/etc/passwd").unwrap_err().to_string(), CHANGED);
-            for path in ["/data/a", "/data/etc", "/mnt/usb/x"] {
-                remove(path).unwrap();
-            }
-            let check = b"[ -e /etc/passwd ] && [ ! -e /data/a ] && [ -e /data/hard ] && [ -d /root ] && echo ok";
-            lines.clear();
-            run(shell(), check, &Progress::default(), Duration::from_secs(20), |l| {
-                lines.push(l.to_vec());
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(lines, [b"ok"]);
+            let setup = b"mkdir -p /data/a/b '/data/new\nline' /home/pi/.ssh /home/pi/a /data/ro/sub /data/false
+                echo x > \"/data/a/b/it's\"; ln /data/a/b/it* /data/hard; ln -s /etc /data/etc; echo x > /data/ro/sub/x
+                for name in cut id sed stat uname; do
+                    mkdir /data/false/$name; printf '#!/bin/sh\\n' > /data/false/$name/$name; chmod +x /data/false/$name/$name
+                done
+                ln -s /missing /home/pi/.gnupg; chown -R 1234 /data /home/pi; chmod 555 /data/ro /data/ro/sub";
+            run(root(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
 
-            // `/home` and `/var` can be links to a different disk. `eve` is not in /etc/passwd.
-            let setup = b"mkdir -p /data/home/bob/.ssh /data/home/bob/a /data/home/eve/.ssh /data/people/ann/.ssh /data/people/\xc3\x81na/.ssh
-                [ -d /var/lib/postgresql ] || { mv /var /data/var; ln -s /data/var /var; }; rm -r /home; ln -s /data/home /home; ln -s /data/people /people
-                echo bob:x:8:8::/home/bob:/bin/sh >> /etc/passwd; echo ann:x:7:7::/people/ann:/bin/sh >> /etc/passwd
-                echo ana:x:6:6::/people/\xc3\x81na:/bin/sh >> /etc/passwd";
-            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
-            let tree = scan_with(shell(), root, &Progress::default()).unwrap();
-            let remove = |path: &str| remove_with(shell(), root, &tree.item(tree.find(Path::new(path)).unwrap()));
-            let paths = [
-                "/data/home",
-                "/data/home/bob",
-                "/data/home/bob/.ssh",
-                "/data/home/eve",
-                "/data/home/eve/.ssh",
-                "/data/people",
-                "/data/people/ann",
-                "/data/people/\u{c1}na",
-                "/data/people/\u{c1}na/.ssh",
-                "/data/people/ann/.ssh",
-                "/data/var",
-                "/data/var/lib",
-                "/data/var/lib/misc",
-            ];
-            // The PostgreSQL image has a volume in `/var`.
-            for path in paths.iter().filter(|p| number == 0 || !p.starts_with("/data/var")) {
-                assert_eq!(remove(path).unwrap_err().to_string(), PROTECTED, "{image} {path}");
-            }
-            remove("/data/home/bob/a").unwrap();
+            let top = Path::new("/");
+            let tree = scan_with(root(), top, &Progress::default()).unwrap();
+            assert!(tree.files(Tree::ROOT) > 1000 && tree.find(Path::new("/data/a/b/it's")).is_some());
+            assert!(volumes_with(user()).unwrap().iter().any(|v| v.path == top));
+            let found = |path: &str| tree.item(tree.find(Path::new(path)).unwrap());
+            let remove = |command, path: &str| remove_with(command, top, &found(path)).map_err(|e| e.to_string());
 
-            // `root` can write everywhere, so a different user removes a directory that its owner cannot write.
-            let setup = b"mkdir -p /srv/user/ro/sub; echo x > /srv/user/ro/sub/x; chown -R 65534 /srv/user; chmod 555 /srv/user/ro /srv/user/ro/sub";
-            run(shell(), setup, &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
-            let user = || {
-                let mut command = Command::new("docker");
-                command.args(["exec", "-i", "-u", "65534", &name, "sh", "-s"]);
-                command
-            };
-            let tree = scan_with(user(), Path::new("/srv"), &Progress::default()).unwrap();
-            remove_with(user(), Path::new("/srv"), &tree.item(tree.find(Path::new("/srv/user/ro")).unwrap())).unwrap();
+            assert!(remove(root(), "/data/a").unwrap_err().contains("as root over SSH"), "{image}");
+            for program in ["cut", "id", "sed", "stat", "uname"] {
+                let error = remove(shell("1234", &format!("/data/false/{program}:")), "/data/a").unwrap_err();
+                let text = if program == "id" { "as root over SSH" } else { "could not examine" };
+                assert!(error.contains(text), "{image} {program}: {error}");
+            }
+            for path in ["/data/my disk 7", "/data/tab\tdisk", "/data/up\t", disk, "/data"] {
+                assert_eq!(remove(user(), path).unwrap_err(), VOLUME, "{image} {path}");
+            }
+            for path in ["/home", "/home/pi", "/home/pi/.ssh", "/home/pi/.gnupg"] {
+                assert_eq!(remove(user(), path).unwrap_err(), PROTECTED, "{image} {path}");
+            }
+            let through_link = Item { path: "/data/etc/passwd".into(), ..found("/etc/passwd") };
+            assert_eq!(remove_with(user(), top, &through_link).unwrap_err().to_string(), CHANGED);
+            // The host protects the system.
+            assert!(remove(user(), "/etc/passwd").unwrap_err().contains("permission"));
+            for path in ["/data/a", "/data/etc", "/data/ro", "/home/pi/a"] {
+                remove(user(), path).unwrap();
+            }
+            let tree = scan_with(root(), top, &Progress::default()).unwrap();
+            let exists = |path: &str| tree.find(Path::new(path)).is_some();
+            assert!(exists("/etc/passwd") && exists("/data/hard") && !exists("/data/a") && !exists("/data/ro"));
         }
     }
 }

@@ -49,7 +49,7 @@ Requires macOS 11 or later.
 
 ## SSH hosts
 
-Diskobra uses the `ssh` program of macOS and your `~/.ssh/config`, so aliases and keys work as in Terminal. It uses keys only: it never asks for a password and never stores one. Before the first scan, connect one time in Terminal to accept the key of the host.
+Diskobra uses the `ssh` program of macOS and your `~/.ssh/config`, so aliases and keys work as in Terminal. It uses keys only: it never asks for a password and never stores one. Diskobra can scan as `root`, but it removes files only as a normal user. Before the first scan, connect one time in Terminal to accept the key of the host.
 
 ## Safety
 
