@@ -670,7 +670,13 @@ fn a_lost_answer_for_a_file_is_not_a_failed_removal() {
         click(&mut h, "I understand");
         h.get_by_label("Delete permanently").click();
         wait(&mut h, title);
-        assert_eq!(find(&h, "This item is possibly removed.").is_some(), error == std::io::ErrorKind::Other);
+        let uncertain = error == std::io::ErrorKind::Other;
+        assert_eq!(find(&h, "This item is possibly removed.").is_some(), uncertain);
+        // The list can be old then, so each way to close the report starts a scan.
+        assert_eq!(find(&h, "Done").is_none(), uncertain);
+        h.key_press(Key::Escape);
+        wait(&mut h, "Clean up");
+        assert_eq!(find(&h, "Select Interview, camera A").is_none(), uncertain);
     }
 }
 
@@ -805,7 +811,7 @@ fn stop_keeps_the_other_items() {
     click(&mut h, "Stop");
     CONTINUE.store(1, Relaxed);
     wait(&mut h, "Removed 1 item, 6.10 GB");
-    h.get_by_label("You stopped before 1 item.");
+    h.get_by_label("The removal stopped before 1 item.");
     click(&mut h, "Done");
     assert_eq!(CALLS.load(Relaxed), 1);
     assert!(find(&h, "Select opt").is_none());
@@ -1190,7 +1196,29 @@ fn stop_keeps_the_other_items_of_an_ssh_disk() {
     until(|| CALLS.load(Relaxed) == 1);
     click(&mut h, "Stop");
     CONTINUE.store(1, Relaxed);
-    wait(&mut h, "You stopped before 1 item.");
+    wait(&mut h, "The removal stopped before 1 item.");
+    assert_eq!(CALLS.load(Relaxed), 1);
+}
+
+#[test]
+fn a_lost_connection_stops_the_removal() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.remove = |_, _, _| {
+        CALLS.fetch_add(1, Relaxed);
+        Err(std::io::Error::other("The connection stopped."))
+    };
+    let mut h = connected(engine);
+    click(&mut h, "Scan / on pi@raspberry.example");
+    wait(&mut h, "Clean up");
+    click(&mut h, "Select opt");
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
+    wait(&mut h, "The removal stopped before 1 item.");
+    assert!(find(&h, "can still be at work").is_some());
     assert_eq!(CALLS.load(Relaxed), 1);
 }
 

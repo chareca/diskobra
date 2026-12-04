@@ -177,7 +177,12 @@ impl State {
                     Err(_) => KEPT,
                 };
                 item.status.store(status, Relaxed);
+                // If the connection stopped, the host can still remove this item. Do not start the next one.
+                let lost = matches!(&result, Err(e) if safe && e.kind() != io::ErrorKind::PermissionDenied);
                 results.push(result);
+                if lost && matches!(source, Source::Remote(..)) {
+                    break;
+                }
             }
             results
         });
@@ -419,8 +424,16 @@ pub fn report(ctx: &Context, state: &State, local: bool) -> Answer {
             ui.add(Label::new(text.replace("{size}", &text::size(*trashed))).wrap());
         }
         if *stopped > 0 {
-            let text = if *stopped == 1 { t("You stopped before 1 item.") } else { t("You stopped before {n} items.") };
+            let text = if *stopped == 1 {
+                t("The removal stopped before 1 item.")
+            } else {
+                t("The removal stopped before {n} items.")
+            };
             ui.label(text.replace("{n}", &text::count(*stopped as u64)));
+        }
+        if *uncertain && !local {
+            let text = t("The other computer can still be at work on this item. Wait a moment before you scan again.");
+            ui.add(Label::new(text).wrap());
         }
         if !errors.is_empty() {
             let text = if errors.len() == 1 {
@@ -458,15 +471,21 @@ pub fn report(ctx: &Context, state: &State, local: bool) -> Answer {
         ui.add_space(10.0);
         let mut answer = Answer::Nothing;
         ui.horizontal_wrapped(|ui| {
-            if theme::safe(ui, t("Done")).clicked() {
+            // After an uncertain removal, the list can show items that are gone. Only a new scan corrects it.
+            if !uncertain && theme::safe(ui, t("Done")).clicked() {
                 answer = Answer::Close;
             }
             let rescan = if *trashed > 0 { t("Scan again and show the Trash") } else { t("Scan again") };
-            if (*trashed > 0 || !errors.is_empty()) && theme::button(ui, rescan).clicked() {
+            let button = if *uncertain { theme::safe } else { theme::button };
+            if (*trashed > 0 || !errors.is_empty()) && button(ui, rescan).clicked() {
                 answer = Answer::Rescan;
             }
         });
         answer
     });
-    if close { Answer::Close } else { answer }
+    match close {
+        true if *uncertain => Answer::Rescan,
+        true => Answer::Close,
+        false => answer,
+    }
 }
