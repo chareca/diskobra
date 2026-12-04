@@ -736,7 +736,10 @@ impl Results {
                 });
             }
             View::Duplicates => {
-                theme::weak(ui, t("Diskobra always keeps one copy. Copies that Finder made can share their space."));
+                theme::weak(
+                    ui,
+                    t("In this list, one copy always stays. Copies that Finder made can share their space."),
+                );
             }
             View::Apps => {
                 theme::weak(ui, t("The size of an app includes its own data. Quit an app before you remove it."));
@@ -874,7 +877,9 @@ impl Results {
         if std::mem::take(&mut self.reset_scroll) {
             area = area.vertical_scroll_offset(0.0);
         }
-        self.extend(ui);
+        if !busy {
+            self.extend(ui);
+        }
         let mut out = Output::default();
         area.show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1053,7 +1058,11 @@ impl Results {
         }
         let shift = ui.input(|i| i.modifiers.shift);
         if response.clicked() {
-            out.events.push(if shift && b.certain { Event::Range(Row::Title(block)) } else { Event::Fold(block) });
+            out.events.push(if shift && b.certain && !self.removal.is_busy() {
+                Event::Range(Row::Title(block))
+            } else {
+                Event::Fold(block)
+            });
         }
         if response.has_focus() {
             out.focus = Some(Row::Title(block));
@@ -1314,8 +1323,10 @@ impl Results {
             ui.horizontal_wrapped(|ui| {
                 ui.label(removal::status_text(items));
                 if !self.is_local() {
-                    theme::weak(ui, t("The current removal continues on the other computer if you close Diskobra."));
-                    return;
+                    theme::weak(
+                        ui,
+                        t("The current item continues on the other computer, also if you stop or close Diskobra."),
+                    );
                 }
                 let stop = !task.progress.cancel.load(Relaxed);
                 if ui.add_enabled_ui(stop, |ui| theme::button(ui, t("Stop")).clicked()).inner {
@@ -1435,9 +1446,8 @@ impl Results {
                         State::Finish { items, results, since }
                     }
                     Some(tree) => {
-                        for (item, _) in items.iter().zip(&results).filter(|(_, r)| r.is_ok()) {
-                            tree.remove(item.node);
-                        }
+                        let removed = items.iter().zip(&results).filter(|(_, r)| r.is_ok());
+                        tree.remove(&removed.map(|(item, _)| item.node).collect::<Vec<_>>());
                         self.selection.refresh(tree);
                         while let Some(parent) = self.tree.parent(self.dir).filter(|_| self.tree.is_removed(self.dir)) {
                             self.dir = parent;

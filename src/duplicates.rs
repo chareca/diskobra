@@ -1,5 +1,6 @@
 //! Files with the same content.
 
+use crate::scan::SF_DATALESS;
 use crate::{NodeId, Progress, Tree, cleanup};
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -13,8 +14,6 @@ use std::sync::atomic::Ordering::Relaxed;
 const MIN_SIZE: u64 = 1024 * 1024;
 /// The bytes that the first comparison reads at the start and at the end of each file.
 const BLOCK: usize = 16 * 1024;
-/// The content of the file is only in the cloud. A read downloads it.
-const SF_DATALESS: u32 = 0x4000_0000;
 
 struct Candidate {
     node: NodeId,
@@ -159,7 +158,7 @@ mod tests {
 
     impl Dir {
         fn new(name: &str) -> Self {
-            let path = std::env::temp_dir().join(format!("ronus-duplicates-{name}-{}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("diskobra-duplicates-{name}-{}", std::process::id()));
             _ = fs::remove_dir_all(&path);
             fs::create_dir(&path).unwrap();
             Self(path)

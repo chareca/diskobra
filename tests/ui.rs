@@ -235,8 +235,13 @@ fn harness(engine: Engine, size: Vec2, theme: Theme, path: Option<&str>) -> Harn
     scaled(engine, size, 2.0, theme, path)
 }
 
-fn scaled(engine: Engine, size: Vec2, scale: f32, theme: Theme, path: Option<&str>) -> Harness<'static, App> {
+/// The tests must not write to the log of the user.
+fn log_to_target() {
     engine::log::DIR.get_or_init(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("log"));
+}
+
+fn scaled(engine: Engine, size: Vec2, scale: f32, theme: Theme, path: Option<&str>) -> Harness<'static, App> {
+    log_to_target();
     let path = path.map(PathBuf::from);
     Harness::builder().with_size(size).with_pixels_per_point(scale).with_theme(theme).build_eframe(|cc| {
         let mut app = App::new(cc, engine, path);
@@ -866,6 +871,34 @@ fn a_refresh_of_an_ssh_disk_changes_only_its_space() {
 }
 
 #[test]
+fn stop_keeps_the_other_items_of_an_ssh_disk() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static CONTINUE: AtomicU64 = AtomicU64::new(0);
+    let mut engine = demo();
+    engine.remove = |_, _, _| {
+        CALLS.fetch_add(1, Relaxed);
+        while CONTINUE.load(Relaxed) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    };
+    let mut h = connected(engine);
+    click(&mut h, "Scan / on pi@raspberry.example");
+    wait(&mut h, "Clean up");
+    click(&mut h, "Select opt");
+    click(&mut h, "Select usr");
+    click(&mut h, "Remove…");
+    wait(&mut h, "Cancel");
+    click(&mut h, "I understand");
+    h.get_by_label("Delete permanently").click();
+    wait(&mut h, "Removing: 0 of 2");
+    click(&mut h, "Stop");
+    CONTINUE.store(1, Relaxed);
+    wait(&mut h, "You stopped before 1 item.");
+    assert_eq!(CALLS.load(Relaxed), 1);
+}
+
+#[test]
 fn an_ssh_disk_has_no_views_for_macos() {
     let mut h = connected(demo());
     click(&mut h, "Scan / on pi@raspberry.example");
@@ -1434,6 +1467,7 @@ fn gpu_snapshot_scan() {
 #[test]
 #[ignore = "only useful in a release build"]
 fn frame_time() {
+    log_to_target();
     for (name, engine) in [("scan", endless(demo())), ("map", demo())] {
         let builder = Harness::builder().with_size(vec2(2560.0, 1406.0) / 1.3).with_pixels_per_point(2.6);
         let mut h: Harness<'static, App> = builder.build_eframe(|cc| App::new(cc, engine, Some("/".into())));
@@ -1503,6 +1537,7 @@ fn film(images: &Path) {
         assert!(path.starts_with("/Users/demo/.Trash"));
         Removal::Permanent
     };
+    log_to_target();
     let frames = Path::new(env!("CARGO_TARGET_TMPDIR")).join("frames");
     std::fs::create_dir_all(&frames).unwrap();
     let builder = Harness::builder().with_size(vec2(960.0, 600.0)).with_pixels_per_point(2.0).with_theme(Theme::Dark);

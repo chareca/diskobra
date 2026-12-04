@@ -7,12 +7,14 @@
 //! tree, and the app does not make a path from it.
 
 use crate::cleanup::{ancestors, extension, tidy};
+use crate::scan::SF_DATALESS;
 use crate::{Group, NodeId, Tree};
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::os::macos::fs::MetadataExt;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -942,8 +944,11 @@ impl Seek for Limited {
     }
 }
 
-/// Does not follow a symbolic link, and does not wait for a pipe.
+/// Does not follow a symbolic link, does not wait for a pipe, and does not download a file from the cloud.
 fn open(path: &Path) -> io::Result<File> {
+    if path.symlink_metadata()?.st_flags() & SF_DATALESS != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     if file.metadata()?.is_file() { Ok(file) } else { Err(io::ErrorKind::InvalidData.into()) }
 }

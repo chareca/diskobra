@@ -375,6 +375,8 @@ fn remove_with_home(root: &Path, item: &Item, confirmed: Removal, home: &Path) -
     let event = if confirmed == Removal::Trash { "trash" } else { "remove" };
     let target = item.path.to_string_lossy();
     let (found, path) = examine().inspect_err(|e| crate::log::event(event, &target, "refused", &e.to_string()))?;
+    // If the app stops during the removal, the log still shows it.
+    crate::log::event(event, &target, "started", "");
     let result = match confirmed {
         Removal::Trash => move_to_trash(&path),
         Removal::Permanent => remove_at(&found.parent, &found.name, &found.stat),
@@ -532,6 +534,19 @@ mod tests {
         let data = Path::new("/System/Volumes/Data").join(t.0.strip_prefix("/").unwrap());
         assert!(!t.allows(&data.join("home/Documents")));
         assert!(t.allows(&data.join("home/Documents/a")));
+    }
+
+    #[test]
+    fn records_the_start_and_the_result() {
+        let logs =
+            crate::log::DIR.get_or_init(|| env::temp_dir().join(format!("diskobra-logs-{}", std::process::id())));
+        let t = Temp::new("records");
+        let file = t.file("home/.Trash/recorded");
+        t.remove(&file, Removal::Permanent).unwrap();
+        let log = fs::read_to_string(logs.join("diskobra.jsonl")).unwrap();
+        let rows: Vec<_> = log.lines().filter(|l| l.contains(file.to_str().unwrap())).collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("\"result\":\"started\"") && rows[1].contains("\"result\":\"ok\""));
     }
 
     #[test]

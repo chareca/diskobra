@@ -591,7 +591,7 @@ mod tests {
             "/",
             &[("usr/lib/x", 99), ("P.photoslibrary/db", 98), ("a/1", 5), ("a/2", 7), ("b", 6), ("removed", 50)],
         );
-        tree.remove(tree.find(Path::new("/removed")).unwrap());
+        tree.remove(&[tree.find(Path::new("/removed")).unwrap()]);
         let names = |before, limit| {
             largest(&tree, before, limit).into_iter().map(|n| tree.path(n).display().to_string()).collect::<Vec<_>>()
         };

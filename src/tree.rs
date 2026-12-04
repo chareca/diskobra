@@ -1,5 +1,6 @@
 //! The result of a scan: a compact tree of files and directories.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -108,16 +109,14 @@ impl Tree {
     /// `children` is a buffer, so that a large tree does not allocate memory for each directory.
     fn sort_children(&mut self, id: NodeId, children: &mut Vec<NodeId>) {
         children.clear();
-        children.extend(self.children(id));
-        if children.len() < 2 {
-            return;
-        }
+        children.extend(self.children(id).filter(|&c| !self.is_removed(c)));
         children.sort_unstable_by_key(|&c| (std::cmp::Reverse(self.size(c)), c));
-        self.nodes[id as usize].first_child = children[0];
-        for pair in children.windows(2) {
-            self.nodes[pair[0] as usize].next_sibling = pair[1];
+        let mut next = NONE;
+        for &child in children.iter().rev() {
+            self.nodes[child as usize].next_sibling = next;
+            next = child;
         }
-        self.nodes[children[children.len() - 1] as usize].next_sibling = NONE;
+        self.nodes[id as usize].first_child = next;
     }
 
     fn node(&self, id: NodeId) -> &Node {
@@ -186,30 +185,30 @@ impl Tree {
         Item { path: self.path(id), inode: n.inode, modified: n.modified, is_dir: n.is_dir }
     }
 
-    /// Removes a node and its content from the tree, not from the disk.
-    pub fn remove(&mut self, id: NodeId) {
-        let Some(parent) = self.parent(id).filter(|_| !self.is_removed(id)) else { return };
-        let next = self.node(id).next_sibling;
-        if self.node(parent).first_child == id {
-            self.nodes[parent as usize].first_child = next;
-        } else {
-            let previous = self.children(parent).find(|&c| self.node(c).next_sibling == id);
-            if let Some(previous) = previous {
-                self.nodes[previous as usize].next_sibling = next;
+    /// Removes nodes and their content from the tree, not from the disk.
+    pub fn remove(&mut self, ids: &[NodeId]) {
+        let mut changed = HashSet::new();
+        for &id in ids {
+            if id == Self::ROOT || self.is_removed(id) {
+                continue;
+            }
+            let (size, files) = (self.size(id), self.files(id));
+            let mut ancestor = self.parent(id);
+            while let Some(a) = ancestor {
+                self.nodes[a as usize].size -= size;
+                self.nodes[a as usize].files -= files;
+                changed.insert(a);
+                ancestor = self.parent(a);
+            }
+            let mut pending = vec![id];
+            while let Some(n) = pending.pop() {
+                self.nodes[n as usize].removed = true;
+                pending.extend(self.children(n).filter(|&c| !self.is_removed(c)));
             }
         }
-        let (size, files) = (self.size(id), self.files(id));
-        let (mut ancestor, mut children) = (Some(parent), Vec::new());
-        while let Some(a) = ancestor {
-            self.nodes[a as usize].size -= size;
-            self.nodes[a as usize].files -= files;
-            self.sort_children(a, &mut children);
-            ancestor = self.parent(a);
-        }
-        let mut pending = vec![id];
-        while let Some(n) = pending.pop() {
-            self.nodes[n as usize].removed = true;
-            pending.extend(self.children(n));
+        let mut children = Vec::new();
+        for id in changed {
+            self.sort_children(id, &mut children);
         }
     }
 }
@@ -254,7 +253,7 @@ mod tests {
         let other = add(&mut t, Tree::ROOT, 10, false);
         t.finish();
         assert_eq!(t.children(Tree::ROOT).next(), Some(movies));
-        t.remove(film);
+        t.remove(&[film]);
         assert_eq!(t.children(Tree::ROOT).collect::<Vec<_>>(), [other, movies]);
     }
 
@@ -263,10 +262,9 @@ mod tests {
         let mut t = sample();
         let a = t.find(Path::new("/r/a")).unwrap();
         let x = t.find(Path::new("/r/a/x")).unwrap();
-        t.remove(x);
-        t.remove(x);
+        t.remove(&[x, x]);
         assert_eq!((t.size(a), t.size(Tree::ROOT), t.files(a)), (20, 70, 1));
-        t.remove(a);
+        t.remove(&[x, a]);
         assert_eq!(t.size(Tree::ROOT), 50);
         assert_eq!(t.ids().count(), 2);
     }

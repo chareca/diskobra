@@ -31,7 +31,7 @@ pub fn event(event: &str, target: &str, result: &str, reason: &str) {
 }
 
 fn level(result: &str) -> &'static str {
-    if matches!(result, "ok" | "stopped" | "canceled") { "info" } else { "error" }
+    if matches!(result, "ok" | "started" | "stopped" | "canceled") { "info" } else { "error" }
 }
 
 fn append(dir: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn appends_rotates_and_is_private() {
-        let dir = std::env::temp_dir().join(format!("ronus-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("diskobra-log-{}", std::process::id()));
         _ = fs::remove_dir_all(&dir);
         for line in ["one\n", "two\n", "three\n"] {
             append(&dir, line, 8).unwrap();

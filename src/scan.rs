@@ -18,7 +18,8 @@ use std::sync::{Arc, Condvar, Mutex};
 // `libc` does not have these values of <sys/attr.h>, <sys/vnode.h>, <sys/stat.h> and <sys/resource.h>.
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 const VDIR: u32 = 2;
-const SF_DATALESS: u32 = 0x4000_0000;
+/// The content of the file is only in the cloud. A read downloads it.
+pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
 const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: c_int = 3;
 const IOPOL_SCOPE_THREAD: c_int = 1;
 const IOPOL_MATERIALIZE_DATALESS_FILES_OFF: c_int = 1;
@@ -359,7 +360,7 @@ mod tests {
     use std::process::Command;
 
     fn new_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ronus-scan-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("diskobra-scan-{name}-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         dir
     }

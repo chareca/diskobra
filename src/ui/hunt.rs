@@ -54,7 +54,8 @@ impl Hunt {
         self.shots.push(Shot { file: file.key, start: now });
         // The rhythm is natural: the pauses are not the same.
         let pause = 0.75 + 0.5 * pixels::bayer(file.key.1 as usize, file.key.0 as usize);
-        self.next = now + pause * 0.66 / (1.0 + 0.45 * speed);
+        // A faster rhythm would flash more than 3 times in one second.
+        self.next = now + (pause * 0.66 / (1.0 + 0.45 * speed)).max(0.34);
     }
 
     /// How near the next ray is, from 0 to 1.
@@ -208,7 +209,7 @@ mod tests {
                 now += 1.0 / 60.0;
             }
             assert!(found * 10 > behind * 6, "{size}: {found} of {behind}");
-            assert!((20..100).contains(&starts), "{size}: {starts} shots in 20 s");
+            assert!((20..60).contains(&starts), "{size}: {starts} shots in 20 s");
         }
     }
 }

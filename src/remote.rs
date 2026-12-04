@@ -143,7 +143,7 @@ check() {
         # The home directories of macOS are not in /etc/passwd.
         case $short in (/home/*/*|/Users/*/*) secret "${short#/*/*/}" ;; esac
     )
-    [ -z "$found" ] || { printf '%s\n' "$found"; return; }
+    [ -z "$found" ] || { printf '%s\n' "${found%%"$nl"*}"; return; }
     if changed; then echo changed; return; fi
     # GNU, then BSD and macOS, then BusyBox.
     for one in --one-file-system -x ''; do
@@ -565,7 +565,12 @@ fn parse_entry(line: &[u8]) -> Option<(RemoteEntry, &[u8])> {
 
 pub fn remove(host: &Host, root: &Path, item: &Item, confirmed: Removal) -> io::Result<()> {
     let result = match confirmed {
-        Removal::Permanent => remove_with(ssh(host, None), root, item),
+        Removal::Permanent => {
+            // If the app stops, the host continues. The log then still shows the removal.
+            let path = clean_to(item.path.as_os_str().as_bytes(), 4096);
+            crate::log::event("ssh_remove", &format!("{}:{path}", host.as_str()), "started", "");
+            remove_with(ssh(host, None), root, item)
+        }
         Removal::Trash => Err(refused("A host has no Trash. Confirm a permanent removal.")),
     };
     record("ssh_remove", host, &item.path, result)
@@ -589,9 +594,11 @@ fn remove_with(command: Command, root: &Path, item: &Item) -> io::Result<()> {
     script.extend(REMOVE.as_bytes());
     let mut answer = Vec::new();
     let stderr = run(command, &script, &Progress::default(), Duration::MAX, |line| {
-        if answer.is_empty() {
-            answer = line.to_vec();
+        // The script writes one line. A host that writes more does not run the script.
+        if !answer.is_empty() {
+            return Err(invalid("The answer of the host is not valid."));
         }
+        answer = line.to_vec();
         Ok(())
     })?;
     match answer.as_slice() {
@@ -621,7 +628,7 @@ mod tests {
 
     impl Temp {
         fn new(name: &str) -> Self {
-            let path = env::temp_dir().join(format!("ronus-remote-{name}-{}", std::process::id()));
+            let path = env::temp_dir().join(format!("diskobra-remote-{name}-{}", std::process::id()));
             fs::create_dir_all(path.join("home")).unwrap();
             Self(path.canonicalize().unwrap())
         }
@@ -1042,7 +1049,7 @@ mod tests {
     #[ignore = "needs Docker and its images"]
     fn works_with_linux() {
         for (number, image) in ["debian:bookworm-slim", "postgres:16-alpine"].iter().enumerate() {
-            let name = format!("ronus-test-{}-{number}", std::process::id());
+            let name = format!("diskobra-test-{}-{number}", std::process::id());
             let mut start = Command::new("docker");
             start.args(["run", "-d", "--rm", "--pull", "never", "--network", "none", "--tmpfs", "/data/my disk 7"]);
             start.args(["--name", &name, "--entrypoint", "sleep", image, "600"]);
