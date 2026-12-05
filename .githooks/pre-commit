@@ -1,0 +1,11 @@
+#!/bin/sh
+# Enable the hooks: git config core.hooksPath .githooks
+set -e
+PATH="$PATH:/opt/homebrew/opt/rustup/bin"
+cargo fmt --check
+if command -v gitleaks >/dev/null; then
+  gitleaks git --pre-commit --staged --redact --no-banner
+else
+  echo "The commit has no secret scan: install gitleaks (brew install gitleaks)." >&2
+  exit 1
+fi
