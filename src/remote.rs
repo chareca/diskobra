@@ -140,6 +140,15 @@ delete() {
         find "./$name" -xdev ! -type d -exec rm -f {} + && find "./$name" -xdev -depth -type d -exec rmdir {} +
     fi
 }
+# Go makes directories that their owner cannot write. `-xdev` also visits the top of a different file system, so only the
+# directories of this device change.
+unlock() {
+    here=$(stat -c %d . 2>/dev/null || stat -f %d .) || return
+    find "./$name" -xdev -type d ! -perm -200 -exec sh -c '
+        for dir do
+            [ "$(stat -c %d -- "$dir" 2>/dev/null || stat -f %d -- "$dir")" = "$0" ] && chmod u+w -- "$dir"
+        done' "$here" {} +
+}
 check() {
     case $(id -u) in (0) echo root; return ;; (''|*[!0-9]*) echo unknown; return ;; esac
     nl='
@@ -153,8 +162,7 @@ check() {
     answer=$( (exec 2>/dev/null; { examine && echo safe; } & { sleep 300; echo late; } &) | head -n 1)
     [ "$answer" = safe ] || { echo "${answer:-unknown}"; return; }
     for one in --one-file-system -x ''; do rm -f $one 2>/dev/null && break; done
-    # Go makes directories that their owner cannot write.
-    delete || { find "./$name" -xdev -type d -exec chmod u+w {} +; delete; }
+    delete || { unlock; delete; }
     if [ -e "./$name" ] || [ -L "./$name" ]; then echo exists; else echo removed; fi
 }
 check
@@ -1392,6 +1400,21 @@ mod tests {
             let tree = scan_with(root(), top, &Progress::default()).unwrap();
             let exists = |path: &str| tree.find(Path::new(path)).is_some();
             assert!(exists("/etc/passwd") && exists("/data/hard") && !exists("/data/a") && !exists("/data/ro"));
+
+            // `unlock` changes only the directories of the item, not the top of a volume in it.
+            let functions = REMOVE.trim_end().strip_suffix("check").unwrap();
+            let setup =
+                b"chmod 555 '/data/my disk 7'; mkdir -p /data/locked/sub; chmod 555 /data/locked/sub /data/locked\n";
+            let script = [&setup[..], functions.as_bytes(), b"name=data\ncd / && unlock"];
+            run(root(), &script.concat(), &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
+            let mut modes = Vec::new();
+            let check = b"stat -c %a '/data/my disk 7' /data/locked /data/locked/sub";
+            run(root(), check, &Progress::default(), Duration::from_secs(20), |l| {
+                modes.push(String::from_utf8_lossy(l).into_owned());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(modes, ["555", "755", "755"], "{image}");
 
             // `delete` without an option for one file system, as with BusyBox: a volume in the item keeps its content.
             let functions = REMOVE.trim_end().strip_suffix("check").unwrap();
