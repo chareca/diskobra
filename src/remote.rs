@@ -132,6 +132,14 @@ examine() {
     [ "$(disk)" = "$volume" ] || say changed
     case $now,$7,$8 in (dir,"$inode",*|file,"$inode","$modified"|time,*,"$modified") ;; (*) say changed ;; esac
 }
+# The `rm` of BusyBox cannot stay on one file system. Then `find -xdev` removes the files, and after them the directories.
+delete() {
+    if [ -n "$one" ]; then
+        rm -rf $one -- "./$name"
+    else
+        find "./$name" -xdev ! -type d -exec rm -f {} + && find "./$name" -xdev -depth -type d -exec rmdir {} +
+    fi
+}
 check() {
     case $(id -u) in (0) echo root; return ;; (''|*[!0-9]*) echo unknown; return ;; esac
     nl='
@@ -146,7 +154,7 @@ check() {
     [ "$answer" = safe ] || { echo "${answer:-unknown}"; return; }
     for one in --one-file-system -x ''; do rm -f $one 2>/dev/null && break; done
     # Go makes directories that their owner cannot write.
-    rm -rf $one -- "./$name" || { find "./$name" -xdev -type d -exec chmod u+w {} +; rm -rf $one -- "./$name"; }
+    delete || { find "./$name" -xdev -type d -exec chmod u+w {} +; delete; }
     if [ -e "./$name" ] || [ -L "./$name" ]; then echo exists; else echo removed; fi
 }
 check
@@ -1384,6 +1392,20 @@ mod tests {
             let tree = scan_with(root(), top, &Progress::default()).unwrap();
             let exists = |path: &str| tree.find(Path::new(path)).is_some();
             assert!(exists("/etc/passwd") && exists("/data/hard") && !exists("/data/a") && !exists("/data/ro"));
+
+            // `delete` without an option for one file system, as with BusyBox: a volume in the item keeps its content.
+            let functions = REMOVE.trim_end().strip_suffix("check").unwrap();
+            let script =
+                [b"echo x > '/data/my disk 7/kept'\n", functions.as_bytes(), b"one=\nname=data\ncd / && delete"];
+            run(root(), &script.concat(), &Progress::default(), Duration::from_secs(20), |_| Ok(())).unwrap();
+            let mut lines = Vec::new();
+            let check = b"ls -A /data; test -f '/data/my disk 7/kept' && echo kept";
+            run(root(), check, &Progress::default(), Duration::from_secs(20), |l| {
+                lines.push(l.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert!(lines.contains(&b"kept".to_vec()) && !lines.contains(&b"hard".to_vec()), "{image}: {lines:?}");
         }
     }
 }
